@@ -10,19 +10,20 @@ set -eu
 cd "$(dirname "$0")"
 . ./build.env
 
-VARIANT=${1:?variant required}
+MODE=${1:?mode required: patch-count | dockerfile | args | build}
+VARIANT=${2:?variant required}
 case "$VARIANT" in
   hip)  PATCHES=1; DOCKERFILE=Dockerfile.rocm; SUFFIX=-hip-gfx1100 ;;
   cuda) PATCHES=2; DOCKERFILE=Dockerfile.cuda; SUFFIX=-cuda-sm75 ;;
   *) echo "unknown variant '$VARIANT' (hip | cuda)" >&2; exit 2 ;;
 esac
 
-case "$1" in
+case "$MODE" in
   patch-count) echo "$PATCHES" ;;
   dockerfile)  echo "$DOCKERFILE" ;;
   args)
-    VERSION=${2:?version required}
-    REVISION=${3:?revision required}
+    VERSION=${3-}
+    REVISION=${4-}
     cat <<EOF
 IMAGE_VERSION=$VERSION$SUFFIX
 IMAGE_REVISION=$REVISION
@@ -46,8 +47,8 @@ EOF
     esac
     ;;
   build)
-    VERSION=${2:?version required}
-    shift 2
+    VERSION=${3:?version required}
+    shift 3
     WORK=$(mktemp -d)
     trap 'rm -rf "$WORK"' EXIT
     git clone --quiet --filter=blob:none "$UPSTREAM_REPO" "$WORK/polystrata"
@@ -56,7 +57,7 @@ EOF
       git -C "$WORK/polystrata" checkout -q FETCH_HEAD
     }
     for p in $(ls patches/*.patch | head -n "$PATCHES"); do
-      git -C "$WORK/polystrata" am -q "$OLDPWD/$p"
+      git -C "$WORK/polystrata" am -q "$PWD/$p"
     done
     REVISION=$(git -C "$WORK/polystrata" rev-parse HEAD)
     # shellcheck disable=SC2046
