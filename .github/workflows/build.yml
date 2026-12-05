@@ -69,7 +69,7 @@ jobs:
           set -eu
           n=$( ./build.sh patch-count "${{ matrix.variant }}" )
           for p in $( ls patches/*.patch | head -n "$n" ); do
-            git -C work/polystrata am "$p"
+            git -C work/polystrata am "$GITHUB_WORKSPACE/$p"
           done
           echo "revision=$( git -C work/polystrata rev-parse HEAD )" >> "$GITHUB_OUTPUT"
 
