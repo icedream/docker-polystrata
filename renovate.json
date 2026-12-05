@@ -4,7 +4,7 @@
     "config:recommended"
   ],
   "schedule": [
-    "weekly"
+    "on sunday"
   ],
   "prBodyNotes": [
     "The main tracker PR is a carry ticket: re-port the patches, then update UPSTREAM_SHA by hand."
