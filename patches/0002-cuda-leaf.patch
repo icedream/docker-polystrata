@@ -1,0 +1,161 @@
+From fd13dfb4775bf990f11a64e097c426a1084f09d0 Mon Sep 17 00:00:00 2001
+From: Carl Kittelberger <icedream@icedream.pw>
+Date: Fri, 4 Dec 2026 23:47:32 +0100
+Subject: [PATCH 2/2] build(cuda): carry the site's CUDA leaf onto poly.10
+
+Upstream ships no CUDA Dockerfile, so this is ours: two stages (the card's host has a few GB free), both
+engines, STRATA_EXPERIMENTAL_SM60 for archs below sm_75, a launcher that calls the venv python. Unchanged
+from icedream-0.2.20-poly.9; the sources are the poly.10 tag.
+
+Upstream-PR: none
+---
+ Dockerfile.cuda | 137 ++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 137 insertions(+)
+ create mode 100644 Dockerfile.cuda
+
+diff --git a/Dockerfile.cuda b/Dockerfile.cuda
+new file mode 100644
+index 000000000..e0a72762e
+--- /dev/null
++++ b/Dockerfile.cuda
+@@ -0,0 +1,137 @@
++# syntax=docker/dockerfile:1
++#
++# PolyStrata on NVIDIA: the CUDA build. Upstream ships no CUDA Dockerfile (only Dockerfile.rocm),
++# so this file is ours.
++#
++# Two stages, because the card this runs on (RTX 2060, 6 GB) is on a node with a few GB free: the
++# CUDA toolkit is only needed to compile strata-poly, and the runtime stage carries no compiler.
++#
++# strata-poly is the engine the Inkling family runs on (setup's "engine": "poly"); the qwen engine is
++# not built here. The binary lands in terminal/engine-poly, where poly's setup expects it.
++#
++# Build (no GPU needed). The default targets sm_75:
++#   docker build -f Dockerfile.cuda -t strata-poly:cuda .
++#   docker build -f Dockerfile.cuda --build-arg CUDA_ARCHITECTURES=89 -t strata-poly:cuda .
++
++ARG UBUNTU_VERSION=24.04
++ARG CUDA_VERSION=12.8.1
++# Both stages take their base from the same registry, which has to carry the `docker.io/` path
++# segment when it is a pull-through mirror.
++ARG IMAGE_REGISTRY=docker.io
++
++FROM ${IMAGE_REGISTRY}/nvidia/cuda:${CUDA_VERSION}-devel-ubuntu${UBUNTU_VERSION} AS build
++
++ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 LANG=C.UTF-8
++
++RUN apt-get update && apt-get install -y --no-install-recommends \
++        build-essential ca-certificates curl git libatomic1 libgomp1 \
++        python3 python3-pip python3-venv unzip \
++    && rm -rf /var/lib/apt/lists/*
++
++WORKDIR /opt/strata
++COPY . .
++
++ARG CUDA_ARCHITECTURES=75
++# re-declared from the global scope so the engine's BUILD.json records the toolkit it was made with
++ARG CUDA_VERSION
++
++# 0.2.20 moved setup.py and the requirements under terminal/, so the build runs there: setup.ROOT is
++# terminal/ and engine_src() resolves the cmake tree at /opt/strata/engine. STRATA_BUILD_POLY
++# defaults ON and the vendored ggml is the default, so neither is passed.
++RUN python3 -m venv .venv \
++    && .venv/bin/pip install --no-cache-dir --upgrade pip \
++    && .venv/bin/pip install --no-cache-dir -r terminal/requirements.txt
++
++WORKDIR /opt/strata/terminal
++RUN CUDA_ARCHITECTURES="$CUDA_ARCHITECTURES" /opt/strata/.venv/bin/python - <<'PYEOF'
++import json, os, pathlib, shutil
++import setup
++
++src = setup.engine_src()
++archs = [a for a in os.environ.get("CUDA_ARCHITECTURES", "75").replace(",", ";").split(";") if a]
++nvcc = "/usr/local/cuda/bin/nvcc"
++if not os.path.exists(nvcc):
++    raise SystemExit(f"ERROR: no CUDA compiler at {nvcc}")
++
++# Pascal (6.x) and Volta (7.0) need STRATA_EXPERIMENTAL_SM60, which is what PolyStrata's own
++# setup passes for a card older than sm_75 (CUDA13_MIN_ARCH). CUDA 12 compiles those archs.
++pascal = ["-DSTRATA_EXPERIMENTAL_SM60=ON"] if min(int(a.split("-")[0]) for a in archs) < 75 else []
++
++setup.cmake_build(src, setup.ROOT / "build-cuda", "strata-poly",
++    ["-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF", "-DSTRATA_BUILD_TESTS=OFF",
++     "-DSTRATA_Q6K_EXPERTS=ON", "-DSTRATA_MMQ_KQUANTS=ON",
++     "-DCMAKE_CUDA_ARCHITECTURES=" + ";".join(archs),
++     f"-DCMAKE_CUDA_COMPILER={nvcc}", "-DSTRATA_PORTABLE=OFF", *pascal], None, "")
++
++# The qwen engine as well: PolyStrata's setup refuses to start a model when no engine component is
++# installed, Inkling included, and the component manifest below lists both binaries.
++setup.cmake_build(src, setup.ROOT / "build-cuda", "strata",
++    ["-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF", "-DSTRATA_BUILD_TESTS=OFF",
++     "-DSTRATA_Q6K_EXPERTS=ON", "-DSTRATA_MMQ_KQUANTS=ON",
++     "-DCMAKE_CUDA_ARCHITECTURES=" + ";".join(archs),
++     f"-DCMAKE_CUDA_COMPILER={nvcc}", "-DSTRATA_PORTABLE=OFF", *pascal], None, "")
++
++eng = setup.ROOT / setup.ENGINE_POLY_DIR
++eng.mkdir(exist_ok=True)
++shutil.copy2(setup.ROOT / "build-cuda" / setup.POLY_EXE, eng / setup.POLY_EXE)
++meta = {"source": "local", "version": setup.source_version(), "archs": archs,
++        "toolkit": 13 if min(int(a) for a in archs) >= 120 else 12,
++        "cuda_dirs": [d for d in ("/usr/local/cuda/bin", "/usr/local/cuda/lib64") if os.path.isdir(d)],
++        "src": setup.source_hash(setup.ENGINE_SOURCES), "vision": "none", "vision_src": None}
++(eng / "BUILD.json").write_text(json.dumps(meta, indent=1))
++
++# The engine component package PolyStrata's setup looks for: a manifest with every file's size and
++# SHA-256, an entrypoint, and no signature (their verifier is a hook, and an unsigned package loads
++# unless STRATA_REQUIRE_SIGNED_COMPONENTS=1). The folder is under the data dir the runtime stage sets
++# with XDG_DATA_HOME, not under setup.ROOT, so the app finds it whatever HOME the container runs with.
++comp = pathlib.Path("/opt/strata/.local/share/polystrata/components/engine") / f"{setup.source_version()}-linux-x86_64-cuda"
++comp.mkdir(parents=True, exist_ok=True)
++shutil.copy2(setup.ROOT / "build-cuda" / setup.EXE, comp / setup.EXE)
++shutil.copy2(setup.ROOT / "build-cuda" / setup.POLY_EXE, comp / setup.POLY_EXE)
++files = []
++for name in (setup.EXE, setup.POLY_EXE):
++    data = (comp / name).read_bytes()
++    files.append({"path": name, "sha256": __import__("hashlib").sha256(data).hexdigest(), "bytes": len(data)})
++manifest = {
++    "schema_version": 2, "id": "strata-engine", "name": "strata-engine",
++    "version": setup.source_version(), "platform": "linux-x86_64", "backend": "cuda",
++    "archs": [f"sm_{a}" if not a.startswith("sm_") else a for a in archs],
++    "build_id": f"local-cuda{os.environ.get('CUDA_VERSION', '')}".strip(), "min_runtime": "0.2.20",
++    "entrypoint": setup.EXE, "files": files, "signature": None,
++}
++(comp / "engine-component.json").write_text(json.dumps(manifest, indent=1))
++print("strata-poly built:", eng / setup.POLY_EXE, "component:", comp)
++PYEOF
++
++RUN rm -rf terminal/build-cuda
++
++FROM ${IMAGE_REGISTRY}/nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu${UBUNTU_VERSION}
++
++LABEL org.opencontainers.image.title="PolyStrata (CUDA)" \
++      org.opencontainers.image.source="https://github.com/simplexai-labs/PolyStrata"
++
++# STRATA_PYTHON and PATH: PolyStrata's launcher prefers a private runtime beside terminal/bin, then a
++# python3 from PATH. The dependencies are in the image's venv, so both point there; without this the
++# launcher picks the system python3 and reports numpy/jinja2/yaml as missing.
++ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 LANG=C.UTF-8 STRATA_EXECV=1 BACKEND=cuda \
++    PYTHONPATH=/opt/strata/terminal \
++    STRATA_PYTHON=/opt/strata/.venv/bin/python3 \
++    XDG_DATA_HOME=/opt/strata/.local/share \
++    PATH=/opt/strata/.venv/bin:$PATH
++
++RUN apt-get update && apt-get install -y --no-install-recommends \
++        ca-certificates curl libatomic1 libgomp1 python3 python3-venv \
++    && rm -rf /var/lib/apt/lists/*
++
++WORKDIR /opt/strata
++COPY --from=build /opt/strata /opt/strata
++RUN chmod +x setup.sh tools/docker/entrypoint.sh \
++    && test -x terminal/engine-poly/strata-poly
++
++VOLUME ["/data"]
++EXPOSE 8080
++
++HEALTHCHECK --interval=30s --timeout=5s --start-period=600s --retries=3 \
++  CMD curl -fs "http://127.0.0.1:${PORT:-8080}/health" || exit 1
++
++ENTRYPOINT ["./tools/docker/entrypoint.sh"]
+-- 
+2.56.1
+

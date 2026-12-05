@@ -1,0 +1,119 @@
+From 753e81eceeb700fe91ac7c977be41daf7e85732a Mon Sep 17 00:00:00 2001
+From: Carl Kittelberger <icedream@icedream.pw>
+Date: Fri, 4 Dec 2026 19:04:31 +0100
+Subject: [PATCH 1/2] build(rocm): take the 0.2.20 recipe from
+ icedream-0.2.20-poly.9
+
+Upstream's Dockerfile.rocm at v0.2.20-poly.10 still installs the pre-0.2.20 layout: it reads
+requirements.txt at the root (that file is terminal/requirements.txt), imports setup from the root
+(setup.py is terminal/setup.py), builds only the strata target (strata-poly is the engine the Inkling
+family and q4_lite run on) and builds the picture reader from tools/vision (it is terminal/tools/vision).
+The recipe from icedream-0.2.20-poly.9 already fixes all five and is the one the poly.9 image in service
+was built with, so carry it forward unchanged. Source is otherwise the poly.10 tag.
+
+Upstream-PR: none
+---
+ Dockerfile.rocm | 42 ++++++++++++++++++++++++++++++++++--------
+ 1 file changed, 34 insertions(+), 8 deletions(-)
+
+diff --git a/Dockerfile.rocm b/Dockerfile.rocm
+index f1317b2d4..9c1308ec4 100644
+--- a/Dockerfile.rocm
++++ b/Dockerfile.rocm
+@@ -70,6 +70,8 @@ COPY . .
+ # Narrow to one for a faster build or add your own (e.g. gfx1030).
+ ARG HIP_ARCHITECTURES=gfx1100;gfx1101;gfx1200;gfx1201
+ ARG BUILD_VISION=1
++# compile parallelism; unset means one job per reported core
++ARG STRATA_BUILD_JOBS
+ 
+ # fail the build early if the base image ever lacks what setup.py's rocm_root()
+ # needs to accept a system ROCm (hipcc, libhipblas, hip-lang dev files)
+@@ -80,18 +82,27 @@ RUN test -x /opt/rocm/bin/hipcc \
+ 
+ RUN python3 -m venv .venv \
+     && .venv/bin/pip install --no-cache-dir --upgrade pip \
+-    && .venv/bin/pip install --no-cache-dir -r requirements.txt \
+-    && chmod +x setup.sh docker-entrypoint.sh
++    && .venv/bin/pip install --no-cache-dir -r terminal/requirements.txt \
++    && chmod +x setup.sh tools/docker/entrypoint.sh
++
++# 0.2.20 moved setup.py, serve/ and the requirements under terminal/, so the build steps run
++# there: setup.ROOT is terminal/ and the engine lands in terminal/engine.
++WORKDIR /opt/strata/terminal
+ 
+ # llama.cpp at the pinned commit, then the engine built exactly the way
+ # setup.py's build_engine_hip() builds it (same defs, same BUILD.json stamp), so
+ # the first container start reuses the image engine instead of recompiling.
+ # Vision encoder remains CPU-only for now on HIP; tools/vision is built
+ # without CUDA here.
+-RUN .venv/bin/python - <<'PYEOF'
++RUN /opt/strata/.venv/bin/python - <<'PYEOF'
+ import json, os, pathlib, shutil
+ import setup
+ 
++# The build host also runs the engine: a container CPU quota does not change what os.cpu_count()
++# reports, so setup.cmake_build would start one compiler per host core. STRATA_BUILD_JOBS caps it.
++if os.environ.get("STRATA_BUILD_JOBS"):
++    os.cpu_count = lambda: 2 * int(os.environ["STRATA_BUILD_JOBS"])
++
+ 
+ # Target all maintainer- and community-validated archs for a fat build by default.
+ # Narrow to one for a faster build or add your own (e.g. gfx1030).
+@@ -106,20 +117,34 @@ os.environ.update({"HIP_PLATFORM": "amd", "HIP_COMPILER": "clang", "HIP_RUNTIME"
+ os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(libs + [os.environ.get("LD_LIBRARY_PATH", "")]).rstrip(os.pathsep)
+ os.environ["PATH"] = os.pathsep.join([str(root / "bin"), str(root / "llvm" / "bin"), os.environ.get("PATH", "")])
+ 
+-setup.cmake_build(setup.ROOT, setup.ROOT / "build-hip", "strata",
++src = setup.engine_src()          # the cmake tree is /opt/strata/engine; setup.ROOT is terminal/
++setup.cmake_build(src, setup.ROOT / "build-hip", "strata",
+     ["-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF", "-DSTRATA_Q6K_EXPERTS=ON", "-DSTRATA_MMQ_KQUANTS=ON", "-DSTRATA_BUILD_TESTS=OFF",
+-     "-DSTRATA_PREFILL_MMQ=ON", "-DCMAKE_HIP_ARCHITECTURES=" + ";".join(archs),
++     "-DSTRATA_BUILD_POLY=ON", "-DSTRATA_PREFILL_MMQ=ON", "-DCMAKE_HIP_ARCHITECTURES=" + ";".join(archs),
+      f"-DCMAKE_HIP_COMPILER={root / 'llvm' / 'bin' / 'clang++'}",
+      f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root}",
+      "-DCMAKE_PREFIX_PATH=" + ";".join([str(root), *libs]),
+      f"-DCMAKE_HIP_FLAGS=--rocm-path={root} --rocm-device-lib-path={bitcode}",
+      f"-DSTRATA_GGML_DIR={llama}"], None, "")
+ 
+-setup.cmake_build(setup.ROOT, setup.ROOT / "build-hip", "tune_hipblaslt", [], None, "")
++setup.cmake_build(src, setup.ROOT / "build-hip", "tune_hipblaslt", [], None, "")
++
++# strata-poly is the engine the Inkling 2 Mini family runs on (setup's "engine": "poly" for it), and
++# cmake/strata_poly.cmake builds it for HIP as well as CUDA. Upstream's Dockerfile builds the qwen
++# engine only, so an image without this target cannot serve the model it is being built for.
++setup.cmake_build(src, setup.ROOT / "build-hip", "strata-poly",
++    ["-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF", "-DSTRATA_Q6K_EXPERTS=ON", "-DSTRATA_MMQ_KQUANTS=ON", "-DSTRATA_BUILD_TESTS=OFF",
++     "-DSTRATA_BUILD_POLY=ON", "-DCMAKE_HIP_ARCHITECTURES=" + ";".join(archs),
++     f"-DCMAKE_HIP_COMPILER={root / 'llvm' / 'bin' / 'clang++'}",
++     f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root}",
++     "-DCMAKE_PREFIX_PATH=" + ";".join([str(root), *libs]),
++     f"-DCMAKE_HIP_FLAGS=--rocm-path={root} --rocm-device-lib-path={bitcode}",
++     f"-DSTRATA_GGML_DIR={llama}"], None, "")
+ 
+ eng = setup.ROOT / "engine"
+ eng.mkdir(exist_ok=True)
+ shutil.copy2(setup.ROOT / "build-hip" / setup.EXE, eng / setup.EXE)
++shutil.copy2(setup.ROOT / "build-hip" / setup.POLY_EXE, eng / setup.POLY_EXE)
+ if (setup.ROOT / "build-hip" / setup.KQ_LIB).exists():      # the K-quant MMQ prompt library (UD-Q4/Q5/Q6_K_XL files)
+     shutil.copy2(setup.ROOT / "build-hip" / setup.KQ_LIB, eng / setup.KQ_LIB)
+ shutil.copy2(setup.ROOT / "build-hip" / "tune_hipblaslt", eng / "tune_hipblaslt")
+@@ -135,7 +160,8 @@ if os.environ.get("BUILD_VISION", "1") == "1":
+ PYEOF
+ 
+ # the cmake trees are build-time only; the engine itself is what the container needs
+-RUN rm -rf build build-hip build-vision
++WORKDIR /opt/strata
++RUN rm -rf terminal/build terminal/build-hip terminal/build-vision
+ 
+ VOLUME ["/data"]
+ EXPOSE 8080
+@@ -147,4 +173,4 @@ EXPOSE 8080
+ HEALTHCHECK --interval=30s --timeout=5s --start-period=600s --retries=3 \
+   CMD curl -fs "http://127.0.0.1:${PORT:-8080}/health" || exit 1
+ 
+-ENTRYPOINT ["./docker-entrypoint.sh"]
++ENTRYPOINT ["./tools/docker/entrypoint.sh"]
+-- 
+2.56.1
+
