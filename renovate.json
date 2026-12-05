@@ -3,8 +3,7 @@
   "extends": ["config:recommended"],
   "schedule": ["weekly"],
   "prBodyNotes": [
-    "The ROCm base bump fails the image's own hipBLASLt check until EXPECTED_HIPBLASLT in build.env is set to the version the new base ships; the check exists so the bump cannot silently change the math library.",
-    "The upstream main tracker PR is a carry ticket: PolyStrata ships releases untagged, so the patch set must be re-ported onto the new main commit and UPSTREAM_SHA updated by hand before this repo builds it (see README, Rolling to a new upstream release)."
+    "The main tracker PR is a carry ticket: re-port the patches, then update UPSTREAM_SHA by hand."
   ],
   "customManagers": [
     {
