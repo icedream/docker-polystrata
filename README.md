@@ -8,7 +8,8 @@ the ROCm recipe at the 0.2.20 tree layout, patch 0002 adds the CUDA recipe for t
 ## Layout
 
 ```
-build.env     pins: upstream repo + release + commit, base images, build flags
+build.env     pins: upstream repo + release + commit, build flags
+rocm.env      the ROCm base image, digest-pinned
 build.sh      variant table + local build entry point
 patches/      0001-*.patch ... applied in numeric order onto the pinned upstream commit
 .github/workflows/build.yml   builds every variant on push and on workflow_dispatch
