@@ -1,4 +1,4 @@
-From fd13dfb4775bf990f11a64e097c426a1084f09d0 Mon Sep 17 00:00:00 2001
+From 37751d3caf1211918765837b4fdaf78ee6973167 Mon Sep 17 00:00:00 2001
 From: Carl Kittelberger <icedream@icedream.pw>
 Date: Fri, 4 Dec 2026 23:47:32 +0100
 Subject: [PATCH 2/2] build(cuda): carry the site's CUDA leaf onto poly.10
