@@ -6,13 +6,10 @@
   "schedule": [
     "on sunday"
   ],
-  "prBodyNotes": [
-    "The main tracker PR is a carry ticket: re-port the patches, then update UPSTREAM_SHA by hand."
-  ],
   "customManagers": [
     {
       "customType": "regex",
-      "description": "Upstream main HEAD, tracked into LATEST_MAIN_SEEN as a carry ticket",
+      "description": "Upstream main HEAD, tracked in LATEST_MAIN_SEEN",
       "managerFilePatterns": [
         "/^build\\.env$/"
       ],
@@ -39,5 +36,15 @@
       "extractVersionTemplate": "^(?<version>\\d+\\.\\d+\\.\\d+)-full$"
     }
   ],
-  "rebaseWhen": "never"
+  "rebaseWhen": "never",
+  "packageRules": [
+    {
+      "matchPackageNames": [
+        "simplexai-labs/PolyStrata"
+      ],
+      "prBodyNotes": [
+        "The carry workflow rebases the patch set onto this commit and pushes the result here. Merge once it is green; if it reports a conflict, a patch needs a human first."
+      ]
+    }
+  ]
 }
