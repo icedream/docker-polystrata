@@ -9,17 +9,16 @@
   "customManagers": [
     {
       "customType": "regex",
-      "description": "Upstream main HEAD, tracked in LATEST_MAIN_SEEN",
+      "description": "Newest PolyStrata release, tracked in LATEST_RELEASE_SEEN",
       "managerFilePatterns": [
         "/^build\\.env$/"
       ],
       "matchStrings": [
-        "LATEST_MAIN_SEEN=(?<currentDigest>[0-9a-f]{40})"
+        "LATEST_RELEASE_SEEN=(?<currentValue>v\\d+\\.\\d+\\.\\d+(?:-poly\\.\\d+)?)"
       ],
       "depNameTemplate": "simplexai-labs/PolyStrata",
-      "packageNameTemplate": "https://github.com/simplexai-labs/PolyStrata",
-      "currentValueTemplate": "main",
-      "datasourceTemplate": "git-refs"
+      "datasourceTemplate": "github-tags",
+      "versioningTemplate": "loose"
     },
     {
       "customType": "regex",

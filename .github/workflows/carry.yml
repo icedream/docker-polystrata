@@ -21,9 +21,9 @@ concurrency:
 
 env:
   UPSTREAM_REPO: simplexai-labs/PolyStrata
-  TRACKER_KEY: LATEST_MAIN_SEEN
-  TAGGED: ""       # the tracker already holds the commit sha
-  BUMP_RELEASE: ""  # upstream releases are untagged; UPSTREAM_RELEASE stays as the carry label
+  TRACKER_KEY: LATEST_RELEASE_SEEN
+  TAGGED: "1"        # the tracker holds a tag name; resolve it to a commit
+  BUMP_RELEASE: "1"  # the carry also moves UPSTREAM_RELEASE
 
 jobs:
   carry:
