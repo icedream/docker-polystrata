@@ -1,0 +1,295 @@
+From 89c45907dbc57b3f723e56c7ea7d2339f3323850 Mon Sep 17 00:00:00 2001
+From: Carl Kittelberger <icedream@icedream.pw>
+Date: Mon, 14 Dec 2026 02:13:43 +0100
+Subject: [PATCH 01/17] feat(ernie55): read the file's geometry and check the
+ tensors of both layer kinds
+
+Stage 1 of the ERNIE 5.5 port: the metadata decides each layer's kind from its compress ratio, and every tensor the compressed kind, the MLA kind and the latent MoE ask for is checked against the width the file's own metadata implies. No kernel is called and loading refuses at on_loaded, so nothing answers wrongly.
+
+Upstream-PR: none
+---
+ engine/src/poly/ernie55.cpp | 206 ++++++++++++++++++++++++++++++++++++
+ engine/src/poly/ernie55.hpp |  58 ++++++++++
+ 2 files changed, 264 insertions(+)
+ create mode 100644 engine/src/poly/ernie55.cpp
+ create mode 100644 engine/src/poly/ernie55.hpp
+
+diff --git a/engine/src/poly/ernie55.cpp b/engine/src/poly/ernie55.cpp
+new file mode 100644
+index 0000000..05ea938
+--- /dev/null
++++ b/engine/src/poly/ernie55.cpp
+@@ -0,0 +1,206 @@
++// src/poly/ernie55.cpp - ERNIE 5.5 Flash's geometry and tensor inventory.
++//
++// Stage 1 of the port: this reads the metadata, decides each layer's kind, and checks that every tensor the two
++// kinds and the latent MoE ask for is in the file at the width it should be.  Nothing is uploaded and no kernel is
++// called yet, so loading ends in the port's own refusal rather than in a wrong answer.
++#include "ernie55.hpp"
++
++#include "runtime.hpp"
++
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++#include <stdexcept>
++
++namespace strata::poly {
++namespace {
++
++constexpr int kHc = 4;              // residual streams; kernels.cu is written for four
++constexpr int kCompressRatio = 128; // positions a compressed row stands for
++constexpr float kMinEps = 1e-7f;    // the RMS epsilon the file may not go under
++
++std::string shape_of(const TensorInfo& t) {
++    std::string s;
++    for (size_t i = 0; i < t.shape.size(); ++i) {
++        if (i) s += ", ";
++        s += std::to_string(t.shape[i]);
++    }
++    return "[" + s + "]";
++}
++
++}  // namespace
++
++// What the file says its layers are.  llama.cpp's converter writes 128 for a compressed layer and 0 for one that
++// keeps every position in an MLA latent, so the ratio decides the kind and not a hard-coded layer list.
++void Ernie55::load_geometry() {
++    check_tu_abi("ernie55");
++    load_shape();
++    auto find = [&](const char* key) { return meta_in(*gg_, key); };
++    auto need = [](bool ok, const char* what) {
++        if (!ok) throw std::runtime_error(std::string("ernie55: ") + what);
++    };
++
++    n_head_ = shape_i("attention.head_count");
++    head_dim_ = shape_i("attention.key_length");
++    n_rot_ = shape_i("rope.dimension_count");
++    window_ = shape_i("attention.sliding_window");
++    q_rank_ = shape_i("attention.q_lora_rank");
++    o_groups_ = shape_i("attention.output_group_count");
++    o_rank_ = shape_i("attention.output_lora_rank");
++    idx_heads_ = shape_i("attention.indexer.head_count");
++    idx_dim_ = shape_i("attention.indexer.key_length");
++    idx_top_k_ = shape_i("attention.indexer.top_k");
++    mla_qk_nope_ = shape_i("attention.key_length_mla");
++    mla_v_ = shape_i("attention.value_length_mla");
++    hc_ = shape_i("hyper_connection.count");
++    hc_eps_ = shape_f("hyper_connection.epsilon");
++    latent_ = shape_i("expert_latent_length");
++    n_dense_ = shape_i("leading_dense_block_count");
++    situ_beta_ = shape_f("activation.situ_beta");
++    situ_linear_beta_ = shape_f("activation.situ_linear_beta");
++
++    need(hc_ == kHc, "hyper_connection.count is not 4");
++    need(shape_i("attention.head_count_kv") == 1, "more than one key head");
++    need(shape_i("expert_shared_count") == 1, "expert_shared_count is not 1");
++    need(n_head_ > 0 && n_head_ % 2 == 0 && idx_heads_ > 0 && idx_dim_ == 128 && idx_top_k_ > 0,
++         "bad attention.head_count or indexer geometry");
++    need(n_rot_ > 0 && n_rot_ % 2 == 0 && n_rot_ < mla_qk_nope_ + n_rot_ && n_rot_ <= idx_dim_,
++         "bad rope.dimension_count");
++    need(head_dim_ > n_rot_ && mla_qk_nope_ > 0 && mla_v_ > 0, "bad attention.key_length_mla or value_length_mla");
++    need(o_groups_ > 0 && n_head_ % o_groups_ == 0 && o_rank_ > 0, "bad attention.output_group_count or lora rank");
++    need(q_rank_ > 0 && latent_ > 0 && window_ > 0, "bad attention.q_lora_rank, expert_latent_length or sliding_window");
++    need(n_dense_ >= 0 && n_dense_ < n_layer_, "leading_dense_block_count is not a prefix of the layers");
++    need(situ_beta_ > 0 && situ_linear_beta_ >= 0, "the situ betas are not set");
++    need(hc_eps_ >= kMinEps, "hyper_connection.epsilon is 0");
++
++    const MetaValue* ratios = find("attention.compress_ratios");
++    need(ratios && ratios->type == MetaType::ARRAY && (int) ratios->items.size() >= n_layer_,
++         "attention.compress_ratios has no value for every layer");
++    kind_.assign((size_t) n_layer_, Kind::kCompressed);
++    int n_mla = 0;
++    for (int il = 0; il < n_layer_; ++il) {
++        const int r = (int) ratios->items[(size_t) il].u;
++        need(r == 0 || r == kCompressRatio, "a compress ratio other than 0 and 128");
++        if (r == 0) {
++            kind_[(size_t) il] = Kind::kMla;
++            ++n_mla;
++        }
++    }
++    need(n_mla > 0 && n_mla < n_layer_, "no layer or every layer keeps its positions");
++
++    const MetaValue* mm = find("logit_multimax");
++    need(mm && mm->type == MetaType::ARRAY && mm->items.size() == multimax_.size(), "logit_multimax is not 8 values");
++    for (size_t i = 0; i < multimax_.size(); ++i) multimax_[i] = (float) mm->items[i].f;
++}
++
++// The tensors of one layer.  The widths are the file's own metadata against the file's own tensors, so a pack that
++// lays a kind out differently fails here in a sentence instead of in a kernel.
++void Ernie55::load_layer(int il) {
++    auto need = [](bool ok, const std::string& what) {
++        if (!ok) throw std::runtime_error("ernie55: " + what);
++    };
++    auto t2 = [&](const char* name, int64_t n_in, int64_t n_out) {
++        const TensorInfo* t = tensor(il, name);
++        need(t != nullptr, blk(il, name) + " is missing");
++        need(t->shape.size() == 2 && t->shape[0] == n_in && t->shape[1] == n_out,
++             blk(il, name) + " is " + shape_of(*t) + ", expected [" + std::to_string(n_in) + ", " +
++                 std::to_string(n_out) + "]");
++        return t;
++    };
++    auto t1 = [&](const char* name, int64_t n) {
++        const TensorInfo* t = tensor(il, name);
++        need(t != nullptr, blk(il, name) + " is missing");
++        need(t->shape.size() == 1 && t->shape[0] == n,
++             blk(il, name) + " is " + shape_of(*t) + ", expected [" + std::to_string(n) + "]");
++        return t;
++    };
++
++    const int n_mix = kHc * (2 + kHc);
++    const bool mla = layer_kind(il);
++    const int q_dim = mla ? n_head_ * (mla_qk_nope_ + n_rot_) : n_head_ * head_dim_;
++    const int gate_dim = mla ? n_head_ * mla_v_ : o_groups_ * o_rank_;
++
++    t1("attn_norm.weight", n_embd_);
++    t1("ffn_norm.weight", n_embd_);
++    t2("hc_attn_fn.weight", (int64_t) kHc * n_embd_, n_mix);
++    t1("hc_attn_scale.weight", 3);
++    t1("hc_attn_base.weight", n_mix);
++    t2("hc_ffn_fn.weight", (int64_t) kHc * n_embd_, n_mix);
++    t1("hc_ffn_scale.weight", 3);
++    t1("hc_ffn_base.weight", n_mix);
++
++    t2("attn_q_a.weight", n_embd_, q_rank_);
++    t1("attn_q_a_norm.weight", q_rank_);
++    t2("attn_q_b.weight", q_rank_, q_dim);
++    t1("attn_sinks.weight", n_head_);
++    t2("attn_vha.weight", n_head_, n_head_);
++    t2("attn_gate.weight", q_rank_, gate_dim);
++
++    if (mla) {
++        t2("attn_kv_a_mqa.weight", n_embd_, 512 + n_rot_);
++        t1("attn_kv_a_norm.weight", 512);
++        const TensorInfo* k_b = tensor(il, "attn_k_b.weight");
++        need(k_b != nullptr, blk(il, "attn_k_b.weight") + " is missing");
++        need(k_b->shape.size() == 3 && k_b->shape[0] == mla_qk_nope_ && k_b->shape[2] == n_head_,
++             blk(il, "attn_k_b.weight") + " is " + shape_of(*k_b));
++        const TensorInfo* v_b = tensor(il, "attn_v_b.weight");
++        need(v_b != nullptr, blk(il, "attn_v_b.weight") + " is missing");
++        need(v_b->shape.size() == 3 && v_b->shape[1] == mla_v_ && v_b->shape[2] == n_head_,
++             blk(il, "attn_v_b.weight") + " is " + shape_of(*v_b));
++        t2("attn_output.weight", q_dim, n_embd_);
++
++        t2("indexer.attn_k.weight", n_embd_, idx_dim_);
++        t2("indexer.attn_q_b.weight", q_rank_, (int64_t) idx_heads_ * idx_dim_);
++        t1("indexer.k_norm.weight", idx_dim_);
++        t1("indexer.k_norm.bias", idx_dim_);
++        t2("indexer.proj.weight", n_embd_, idx_heads_);
++    } else {
++        t2("attn_kv.weight", n_embd_, head_dim_);
++        t1("attn_kv_a_norm.weight", head_dim_);
++        t2("attn_compressor_kv.weight", n_embd_, head_dim_);
++        t2("attn_compressor_gate.weight", n_embd_, head_dim_);
++        t1("attn_compressor_norm.weight", head_dim_);
++        t2("attn_compressor_ape.weight", head_dim_, kCompressRatio);
++        t2("attn_output_a.weight", (int64_t) n_head_ * head_dim_ / o_groups_, (int64_t) o_groups_ * o_rank_);
++        t2("attn_output_b.weight", (int64_t) o_groups_ * o_rank_, n_embd_);
++    }
++
++    if (il < n_dense_) {
++        t2("ffn_gate.weight", n_embd_, n_ff_);
++        t2("ffn_up.weight", n_embd_, n_ff_);
++        t2("ffn_down.weight", n_ff_, n_embd_);
++        return;
++    }
++
++    // The router scores two values an expert: the split-feature sigmoid the graph feeds in finished.
++    t2("ffn_gate_inp.weight", n_embd_, (int64_t) 2 * n_expert_);
++    t1("exp_scale.weight", n_expert_);
++    if (const TensorInfo* b = tensor(il, "exp_probs_b.bias")) need(b->elements() == n_expert_, blk(il, "exp_probs_b.bias") + " is not one value an expert");
++
++    // Routed experts run in the latent the layer projects into, not at the embedding width.
++    t2("ffn_routed_down.weight", n_embd_, latent_);
++    t1("ffn_routed_norm.weight", latent_);
++    t2("ffn_routed_up.weight", latent_, n_embd_);
++    const TensorInfo* gate = tensor(il, "ffn_gate_exps.weight");
++    need(gate && gate->shape.size() == 3 && gate->shape[0] == latent_ && gate->shape[2] == n_expert_,
++         blk(il, "ffn_gate_exps.weight") + " is not a latent-by-expert stack");
++    const TensorInfo* up = tensor(il, "ffn_up_exps.weight");
++    need(up && up->shape.size() == 3 && up->shape[0] == latent_ && up->shape[2] == n_expert_,
++         blk(il, "ffn_up_exps.weight") + " is not a latent-by-expert stack");
++    const TensorInfo* down = tensor(il, "ffn_down_exps.weight");
++    need(down && down->shape.size() == 3 && down->shape[1] == latent_ && down->shape[2] == n_expert_,
++         blk(il, "ffn_down_exps.weight") + " is not an expert-by-latent stack");
++
++    t2("ffn_gate_shexp.weight", n_embd_, n_ff_shexp_);
++    t2("ffn_up_shexp.weight", n_embd_, n_ff_shexp_);
++    t2("ffn_down_shexp.weight", n_ff_shexp_, n_embd_);
++}
++
++// The four streams' weights at the output are the last layer's, as in the code that runs them.
++void Ernie55::on_loaded() {
++    if (!kForwardPath)
++        throw std::runtime_error(
++            "ernie55: the file's geometry and tensors check out; the forward path of this port is not written yet");
++}
++
++}  // namespace strata::poly
+diff --git a/engine/src/poly/ernie55.hpp b/engine/src/poly/ernie55.hpp
+new file mode 100644
+index 0000000..b746710
+--- /dev/null
++++ b/engine/src/poly/ernie55.hpp
+@@ -0,0 +1,58 @@
++// src/poly/ernie55.hpp - ERNIE 5.5 Flash (llama.cpp architecture "ernie5_5").
++//
++// A DeepSeek-V4 hybrid: 43 layers over four residual streams joined by hyper-connections, and two kinds of
++// attention layer interleaved.  Six of them (7, 14, 21, 28, 35, 42) keep every position in an MLA latent and read
++// the 2048 the indexer picks; the other 37 read rows a 128-to-1 compressor made, and no indexer selects them.
++// Every layer mixes its own heads with attn_vha and gates the grouped output with a sigmoid of the q latent.
++// The routed experts run in a 2048-wide latent the layer projects into and out of, with situ on the gate and up.
++//
++// The reference for the math is llama.cpp's ernie5_5 graph (PR #33875, src/models/deepseek4.cpp) and the two halves
++// of its raw cache (src/llama-kv-cache-dsv4.cpp).
++#pragma once
++
++#include "engine.hpp"
++
++#include <array>
++#include <vector>
++
++namespace strata::poly {
++
++class Ernie55 final : public Engine {
++public:
++    // Stage 1 of the port: the file's shape is read and every tensor a layer needs is checked, and loading stops
++    // there.  The forward path lands in the stages after it, so a run refuses instead of answering wrongly.
++    static constexpr bool kForwardPath = false;
++
++protected:
++    void load_geometry() override;
++    void load_layer(int il) override;
++    void alloc_caches() override {}
++    void assign_scratch() override {}
++    void on_loaded() override;
++
++private:
++    /// A layer's history: compressed rows from a 128-to-1 squeeze, or every position in an MLA latent.
++    enum class Kind : int { kCompressed = 0, kMla = 1 };
++
++    bool layer_kind(int il) const { return kind_[(size_t) il] == Kind::kMla; }
++
++    std::vector<Kind> kind_;   ///< one a layer, from attention.compress_ratios
++
++    int n_head_ = 0;          ///< 64 in both kinds
++    int head_dim_ = 0;        ///< the compressed kind's key length, 512
++    int mla_qk_nope_ = 0;     ///< the MLA kind's key length without its rope, 192
++    int mla_v_ = 0;           ///< the MLA kind's value length, 256
++    int n_rot_ = 0;           ///< 64 in both kinds
++    int window_ = 0;          ///< the raw ring the compressed kind reads
++    int q_rank_ = 0;
++    int o_groups_ = 0, o_rank_ = 0;   ///< the compressed kind's grouped low-rank output
++    int idx_heads_ = 0, idx_dim_ = 0, idx_top_k_ = 0;
++    int latent_ = 0;          ///< the routed experts' width, ffn_routed_down's output
++    int n_dense_ = 0;         ///< leading layers that run a dense FFN instead of experts
++    int hc_ = 0;              ///< residual streams joined by hyper-connections
++    float hc_eps_ = 0;
++    float situ_beta_ = 0, situ_linear_beta_ = 0;
++    std::array<float, 8> multimax_{};   ///< four ranges, then four scales, on the logits
++};
++
++}  // namespace strata::poly
+-- 
+2.56.1
+

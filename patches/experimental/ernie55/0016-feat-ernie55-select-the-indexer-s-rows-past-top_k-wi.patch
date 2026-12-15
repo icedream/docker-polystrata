@@ -1,0 +1,136 @@
+From 0a807e7d4c592c259d7b9d8a7f6221bdad794390 Mon Sep 17 00:00:00 2001
+From: Carl Kittelberger <icedream@icedream.pw>
+Date: Tue, 15 Dec 2026 00:15:29 +0100
+Subject: [PATCH 16/17] feat(ernie55): select the indexer's rows past top_k +
+ window
+
+Below that the reference is dense, so the MLA layers attend every row as before; past it the indexer scores the cached keys from its own queries, the sliding window is forced in at +inf before the selection, and the attend call reads the list. The indexer's LayerNorm epsilon is not in the file: llama.cpp's ernie5_5 fixes it at 1e-6.
+
+Upstream-PR: none
+---
+ engine/src/poly/ernie55.cpp | 51 ++++++++++++++++++++++++++++++++++---
+ engine/src/poly/ernie55.hpp | 10 ++++++++
+ 2 files changed, 57 insertions(+), 4 deletions(-)
+
+diff --git a/engine/src/poly/ernie55.cpp b/engine/src/poly/ernie55.cpp
+index 0b9b3b6..cb5a029 100644
+--- a/engine/src/poly/ernie55.cpp
++++ b/engine/src/poly/ernie55.cpp
+@@ -22,6 +22,8 @@ constexpr int kHc = 4;              // residual streams; kernels.cu is written f
+ constexpr int kCompressRatio = 128; // positions a compressed row stands for
+ constexpr float kMinEps = 1e-7f;    // the RMS epsilon the file may not go under
+ constexpr float kPi = 3.14159265358979323846f;
++// The indexer's LayerNorm epsilon is not in the file: llama.cpp's ernie5_5 fixes it at 1e-6 for the whole family.
++constexpr float kIdxNormEps = 1e-6f;
+ 
+ // The arguments of ggml's rope_ext as the ERNIE graph gives them, and its rope_yarn_corr_dims().
+ Rope make_rope(float base, int n_rot, float freq_scale, float ext_factor, int n_ctx_orig, float beta_fast,
+@@ -244,6 +246,11 @@ void Ernie55::load_layer(int il) {
+         t1("indexer.k_norm.weight", idx_dim_);
+         t1("indexer.k_norm.bias", idx_dim_);
+         t2("indexer.proj.weight", n_embd_, idx_heads_);
++        B.idx_k = mat("indexer.attn_k.weight", n_embd_, idx_dim_);
++        B.idx_k_norm = f32("indexer.k_norm.weight", idx_dim_);
++        B.idx_k_norm_b = f32("indexer.k_norm.bias", idx_dim_);
++        B.idx_q_b = mat("indexer.attn_q_b.weight", q_rank_, (int64_t) idx_heads_ * idx_dim_);
++        B.idx_proj = mat("indexer.proj.weight", n_embd_, idx_heads_);
+     } else {
+         t2("attn_kv.weight", n_embd_, head_dim_);
+         t1("attn_kv_a_norm.weight", head_dim_);
+@@ -426,6 +433,8 @@ void Ernie55::alloc_caches() {
+             // reserve one row for the whole context and leave cover() nothing more to map for it.
+             B.mla_ring = opt_.max_context;
+             B.mla = (uint16_t*) kv_alloc((size_t) mla_rank_ * sizeof(uint16_t), 1);
++            B.idx_ring = opt_.max_context;
++            B.idx = (uint16_t*) kv_alloc((size_t) idx_dim_ * sizeof(uint16_t), 1);
+             continue;
+         }
+         B.raw = (uint16_t*) seq_alloc((size_t) raw_ring_ * head_dim_ * sizeof(uint16_t), "the attention cache");
+@@ -471,6 +480,14 @@ void Ernie55::assign_scratch() {
+         krow_ = fbuf(n * mla_rank_);
+         mla_vout_ = fbuf(heads_mla * mla_v_);
+         mla_gate_ = fbuf(heads_mla * mla_v_);
++        score_stride_ = opt_.max_context;
++        sel_stride_ = idx_top_k_ + window_;
++        ik_ = fbuf(n * idx_dim_);
++        ikn_ = fbuf(n * idx_dim_);
++        iq_ = fbuf(n * (size_t) idx_heads_ * idx_dim_);
++        iw_ = fbuf(n * idx_heads_);
++        iscore_ = fbuf(n * (size_t) score_stride_);
++        isel_ = (int32_t*) fbuf(n * (size_t) sel_stride_);
+     }
+ }
+ 
+@@ -536,11 +553,37 @@ void Ernie55::attention_mla(Block& B, int64_t pos, int n) {
+         if (head < n) store_f16(krow_ + (size_t) head * mla_rank_, B.mla, mla_rank_, 0, n - head, st_);
+     }
+ 
+-    // Dense for now: ratio 1 makes a row one position, so a token attends every row up to its own.  The indexer's
+-    // selection belongs where `sel` is null here.
++    // The indexer's key: one key a position, so one head where the query side has idx_heads_.
++    lin(B.idx_k, xn_, ik_, n, xq_);
++    layer_norm(ik_, fp(B.idx_k_norm), fp(B.idx_k_norm_b), ikn_, idx_dim_, n, kIdxNormEps, st_);
++    rope_neox(ikn_, ikn_, idx_dim_, 1, 0, n_rot_, B.rope.theta_scale, pos, 1, n, st_);
++    if (at) {
++        store_f16_at(ikn_, B.idx, idx_dim_, at, n, B.idx_ring, st_);
++    } else {
++        const int row = (int) (pos % B.idx_ring), head = std::min(n, B.idx_ring - row);
++        store_f16(ikn_, B.idx, idx_dim_, row, head, st_);
++        if (head < n) store_f16(ikn_ + (size_t) head * idx_dim_, B.idx, idx_dim_, 0, n - head, st_);
++    }
++
++    // The reference is dense while a token sees sel_stride_ rows or fewer; past that the indexer scores every row
++    // from its queries and the heads' weights, the window's cells are forced in at +inf, and the selection goes to
++    // the attend call.  Its own window stays 0: the window's rows are among the selected, and both paths would
++    // attend them twice.
+     const float scale = 1.f / std::sqrt((float) mla_qk_);
+-    dsv4_attend(qq_, nullptr, 0, 0, B.mla, 1, nullptr, 0, 0, fp(B.sinks), att_, mla_rank_, n_head_, scale, pos, n, st_,
+-                at, sized);
++    if (pos + n > sel_stride_) {
++        lin(B.idx_q_b, qr_, iq_, n);
++        rope_neox(iq_, iq_, idx_dim_, idx_heads_, 0, n_rot_, B.rope.theta_scale, pos, 1, n, st_);
++        lin(B.idx_proj, xn_, iw_, n);
++        const float iscale = 1.f / std::sqrt((float) (idx_dim_ * idx_heads_));
++        dsv4_idx_score(iq_, iw_, B.idx, iscore_, score_stride_, idx_dim_, idx_heads_, 1, pos, n, iscale, st_);
++        dsv4_window_inf(iscore_, score_stride_, window_, pos, n, st_);
++        dsv4_select(iscore_, score_stride_, isel_, sel_stride_, sel_stride_, 1, pos, n, st_);
++        dsv4_attend(qq_, nullptr, 0, 0, B.mla, 1, isel_, sel_stride_, sel_stride_, fp(B.sinks), att_, mla_rank_,
++                    n_head_, scale, pos, n, st_, at, sized);
++    } else {
++        dsv4_attend(qq_, nullptr, 0, 0, B.mla, 1, nullptr, 0, 0, fp(B.sinks), att_, mla_rank_, n_head_, scale, pos, n,
++                    st_, at, sized);
++    }
+ 
+     // A head's attention is its latent; the value projection takes that a head at a time, attn_vha mixes the heads by
+     // value, the gate of the q latent weighs them, and the last matrix takes them to the width of the residual.
+diff --git a/engine/src/poly/ernie55.hpp b/engine/src/poly/ernie55.hpp
+index 8bac537..eb5e91d 100644
+--- a/engine/src/poly/ernie55.hpp
++++ b/engine/src/poly/ernie55.hpp
+@@ -88,6 +88,10 @@ private:
+         Dev v_b;                   ///< the value projection out of the latent, a head's share of it a head
+         uint16_t* mla = nullptr;   ///< the MLA kind's rows, a position each: the kv latent and its rope, fp16
+         int mla_ring = 0;
++        Dev idx_k, idx_k_norm, idx_k_norm_b;  ///< the indexer's key: its matrix from the input, then its LayerNorm's two
++        Dev idx_q_b, idx_proj;               ///< its queries from the normed q latent, and the heads' score weights
++        uint16_t* idx = nullptr;   ///< the indexer's keys, a position each, fp16
++        int idx_ring = 0;
+         Rope rope;
+     };
+ 
+@@ -131,6 +135,12 @@ private:
+     float *qn_ = nullptr, *qpe_ = nullptr, *qabs_ = nullptr, *qq_ = nullptr;   ///< the MLA kind's query, a head at a time
+     float *mla_vout_ = nullptr, *mla_gate_ = nullptr;                        ///< its value projection and the gate
+     float *kvlin_ = nullptr, *kpe_ = nullptr, *krow_ = nullptr;                ///< its key latent, its rope, the row
++    float *ik_ = nullptr, *ikn_ = nullptr;    ///< the indexer's key, before and after its LayerNorm and rope
++    float *iq_ = nullptr, *iw_ = nullptr;     ///< the indexer's queries and the heads' weights of its scores
++    float* iscore_ = nullptr;                 ///< the indexer's scores, score_stride_ a token
++    int32_t* isel_ = nullptr;                 ///< the rows a token attends past sel_stride_, sel_stride_ apart
++    int score_stride_ = 0;   ///< the rows one token's scores can take: the whole context
++    int sel_stride_ = 0;     ///< idx_top_k_ + window_, the rows a token's selection holds
+     float* lat_ = nullptr;  ///< the latent the experts read, n * latent_
+     float* shx_ = nullptr;  ///< the shared expert's output, before it joins the routed sum
+     int raw_ring_ = 0;
+-- 
+2.56.1
+

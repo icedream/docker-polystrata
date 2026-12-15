@@ -1,0 +1,41 @@
+From 3c441c5542ebeb8eec33801d85bb645788422699 Mon Sep 17 00:00:00 2001
+From: Carl Kittelberger <icedream@icedream.pw>
+Date: Tue, 15 Dec 2026 01:37:11 +0100
+Subject: [PATCH 17/17] refactor(ernie55): drop a dead duplicate of ring_runs
+
+The static template above alloc_caches() was a copy of the anonymous
+namespace one, unreachable from every call site above it.  The comment
+it displaced stayed stale over alloc_caches() and now names what that
+function actually allocates.
+
+Upstream-PR: none
+---
+ engine/src/poly/ernie55.cpp | 12 +-----------
+ 1 file changed, 1 insertion(+), 11 deletions(-)
+
+diff --git a/engine/src/poly/ernie55.cpp b/engine/src/poly/ernie55.cpp
+index cb5a029..4f32708 100644
+--- a/engine/src/poly/ernie55.cpp
++++ b/engine/src/poly/ernie55.cpp
+@@ -410,17 +410,7 @@ void Ernie55::load_extra(const uint8_t* src, int64_t pos) {
+     }
+ }
+ 
+-// The window ring of every compressed layer and one ring per compressor; the MLA kind's latent cache is stage 3.
+-// The positions [pos - keep, pos) as runs of a ring's rows: f(the run's first slot among the keep, its first ring
+-// row, its rows).  A position before the sequence's start has no run.
+-template <class F>
+-static void ring_runs(int64_t pos, int keep, int ring, F&& f) {
+-    for (int64_t p = std::max<int64_t>(0, pos - keep); p < pos;) {
+-        const int64_t at = p % ring, m = std::min<int64_t>(pos - p, ring - at);
+-        f((size_t) (p - (pos - keep)), (size_t) at, (size_t) m);
+-        p += m;
+-    }
+-}
++// The window ring of every compressed layer, one ring a compressor, and the MLA kind's two rows a position.
+ 
+ void Ernie55::alloc_caches() {
+     raw_ring_ = std::min(opt_.max_context, window_ + kCompressRatio);
+-- 
+2.56.1
+

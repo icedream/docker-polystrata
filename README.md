@@ -44,3 +44,9 @@ Locally:
 2. Update `build.env` and regenerate the numbered patches from the fork branch; re-check the
    variant table.
 3. Repin the base image digests if the base changed.
+
+## Experimental
+
+`patches/experimental/` holds series that are not part of any variant. The glob in `build.sh` does not recurse, so
+nothing there is applied by `hip` or `cuda`; each subfolder carries a README with its base commit, apply order and
+known state. `experimental/ernie55` is a port of the ERNIE 5.5 Flash Preview architecture into `strata-poly`.

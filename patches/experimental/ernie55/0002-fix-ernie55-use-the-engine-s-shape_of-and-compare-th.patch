@@ -1,0 +1,107 @@
+From be22141b29805edc3c3e1959954615094ee6e0a0 Mon Sep 17 00:00:00 2001
+From: Carl Kittelberger <icedream@icedream.pw>
+Date: Mon, 14 Dec 2026 09:57:44 +0100
+Subject: [PATCH 02/17] fix(ernie55): use the engine's shape_of and compare the
+ tensor dims as int64
+
+The file's own helper shadowed runtime.hpp's, and the shape vectors are size_t. The object is now in the strata-poly target so a compile catches the next stage's edits.
+
+Upstream-PR: none
+---
+ engine/cmake/strata_poly.cmake |  2 +-
+ engine/src/poly/ernie55.cpp    | 25 ++++++++-----------------
+ 2 files changed, 9 insertions(+), 18 deletions(-)
+
+diff --git a/engine/cmake/strata_poly.cmake b/engine/cmake/strata_poly.cmake
+index c3cb5c7..52f4377 100644
+--- a/engine/cmake/strata_poly.cmake
++++ b/engine/cmake/strata_poly.cmake
+@@ -391,7 +391,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
+   endif()
+ 
+   add_executable(strata-poly src/poly/main.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp src/poly/qwen35.cpp
+-                            src/poly/gemma4.cpp src/poly/deepseek4.cpp src/poly/lfm2moe.cpp src/poly/flint.cpp
++                            src/poly/gemma4.cpp src/poly/deepseek4.cpp src/poly/ernie55.cpp src/poly/lfm2moe.cpp src/poly/flint.cpp
+                             src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/cpu_experts.cpp
+                             src/poly/spill.cpp src/core/conversation_memory.cpp)
+   target_include_directories(strata-poly PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+diff --git a/engine/src/poly/ernie55.cpp b/engine/src/poly/ernie55.cpp
+index 05ea938..bbd01d3 100644
+--- a/engine/src/poly/ernie55.cpp
++++ b/engine/src/poly/ernie55.cpp
+@@ -19,15 +19,6 @@ constexpr int kHc = 4;              // residual streams; kernels.cu is written f
+ constexpr int kCompressRatio = 128; // positions a compressed row stands for
+ constexpr float kMinEps = 1e-7f;    // the RMS epsilon the file may not go under
+ 
+-std::string shape_of(const TensorInfo& t) {
+-    std::string s;
+-    for (size_t i = 0; i < t.shape.size(); ++i) {
+-        if (i) s += ", ";
+-        s += std::to_string(t.shape[i]);
+-    }
+-    return "[" + s + "]";
+-}
+-
+ }  // namespace
+ 
+ // What the file says its layers are.  llama.cpp's converter writes 128 for a compressed layer and 0 for one that
+@@ -102,7 +93,7 @@ void Ernie55::load_layer(int il) {
+     auto t2 = [&](const char* name, int64_t n_in, int64_t n_out) {
+         const TensorInfo* t = tensor(il, name);
+         need(t != nullptr, blk(il, name) + " is missing");
+-        need(t->shape.size() == 2 && t->shape[0] == n_in && t->shape[1] == n_out,
++        need(t->shape.size() == 2 && (int64_t) t->shape[0] == n_in && (int64_t) t->shape[1] == n_out,
+              blk(il, name) + " is " + shape_of(*t) + ", expected [" + std::to_string(n_in) + ", " +
+                  std::to_string(n_out) + "]");
+         return t;
+@@ -110,7 +101,7 @@ void Ernie55::load_layer(int il) {
+     auto t1 = [&](const char* name, int64_t n) {
+         const TensorInfo* t = tensor(il, name);
+         need(t != nullptr, blk(il, name) + " is missing");
+-        need(t->shape.size() == 1 && t->shape[0] == n,
++        need(t->shape.size() == 1 && (int64_t) t->shape[0] == n,
+              blk(il, name) + " is " + shape_of(*t) + ", expected [" + std::to_string(n) + "]");
+         return t;
+     };
+@@ -141,11 +132,11 @@ void Ernie55::load_layer(int il) {
+         t1("attn_kv_a_norm.weight", 512);
+         const TensorInfo* k_b = tensor(il, "attn_k_b.weight");
+         need(k_b != nullptr, blk(il, "attn_k_b.weight") + " is missing");
+-        need(k_b->shape.size() == 3 && k_b->shape[0] == mla_qk_nope_ && k_b->shape[2] == n_head_,
++        need(k_b->shape.size() == 3 && (int64_t) k_b->shape[0] == mla_qk_nope_ && (int64_t) k_b->shape[2] == n_head_,
+              blk(il, "attn_k_b.weight") + " is " + shape_of(*k_b));
+         const TensorInfo* v_b = tensor(il, "attn_v_b.weight");
+         need(v_b != nullptr, blk(il, "attn_v_b.weight") + " is missing");
+-        need(v_b->shape.size() == 3 && v_b->shape[1] == mla_v_ && v_b->shape[2] == n_head_,
++        need(v_b->shape.size() == 3 && (int64_t) v_b->shape[1] == mla_v_ && (int64_t) v_b->shape[2] == n_head_,
+              blk(il, "attn_v_b.weight") + " is " + shape_of(*v_b));
+         t2("attn_output.weight", q_dim, n_embd_);
+ 
+@@ -175,20 +166,20 @@ void Ernie55::load_layer(int il) {
+     // The router scores two values an expert: the split-feature sigmoid the graph feeds in finished.
+     t2("ffn_gate_inp.weight", n_embd_, (int64_t) 2 * n_expert_);
+     t1("exp_scale.weight", n_expert_);
+-    if (const TensorInfo* b = tensor(il, "exp_probs_b.bias")) need(b->elements() == n_expert_, blk(il, "exp_probs_b.bias") + " is not one value an expert");
++    if (const TensorInfo* b = tensor(il, "exp_probs_b.bias")) need((int64_t) b->elements() == n_expert_, blk(il, "exp_probs_b.bias") + " is not one value an expert");
+ 
+     // Routed experts run in the latent the layer projects into, not at the embedding width.
+     t2("ffn_routed_down.weight", n_embd_, latent_);
+     t1("ffn_routed_norm.weight", latent_);
+     t2("ffn_routed_up.weight", latent_, n_embd_);
+     const TensorInfo* gate = tensor(il, "ffn_gate_exps.weight");
+-    need(gate && gate->shape.size() == 3 && gate->shape[0] == latent_ && gate->shape[2] == n_expert_,
++    need(gate && gate->shape.size() == 3 && (int64_t) gate->shape[0] == latent_ && (int64_t) gate->shape[2] == n_expert_,
+          blk(il, "ffn_gate_exps.weight") + " is not a latent-by-expert stack");
+     const TensorInfo* up = tensor(il, "ffn_up_exps.weight");
+-    need(up && up->shape.size() == 3 && up->shape[0] == latent_ && up->shape[2] == n_expert_,
++    need(up && up->shape.size() == 3 && (int64_t) up->shape[0] == latent_ && (int64_t) up->shape[2] == n_expert_,
+          blk(il, "ffn_up_exps.weight") + " is not a latent-by-expert stack");
+     const TensorInfo* down = tensor(il, "ffn_down_exps.weight");
+-    need(down && down->shape.size() == 3 && down->shape[1] == latent_ && down->shape[2] == n_expert_,
++    need(down && down->shape.size() == 3 && (int64_t) down->shape[1] == latent_ && (int64_t) down->shape[2] == n_expert_,
+          blk(il, "ffn_down_exps.weight") + " is not an expert-by-latent stack");
+ 
+     t2("ffn_gate_shexp.weight", n_embd_, n_ff_shexp_);
+-- 
+2.56.1
+

@@ -1,0 +1,103 @@
+From 988d39516a23d2d6bf164ea8af9c536bd815a0e7 Mon Sep 17 00:00:00 2001
+From: Carl Kittelberger <icedream@icedream.pw>
+Date: Mon, 14 Dec 2026 20:55:44 +0100
+Subject: [PATCH 03/17] feat(ernie55): dispatch the architecture and refuse
+ every entry point it has not implemented
+
+Ernie55 is concrete now: the four pure virtuals a load reads hand back the cache shape the metadata implies, and the layer, route and output entry points throw rather than return a number no kernel computed.
+
+Upstream-PR: none
+---
+ engine/src/poly/engine.cpp  |  2 ++
+ engine/src/poly/ernie55.cpp | 17 ++++++++++++++---
+ engine/src/poly/ernie55.hpp | 20 ++++++++++++++++++++
+ 3 files changed, 36 insertions(+), 3 deletions(-)
+
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index 7986508..e77a342 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -10,6 +10,7 @@
+ #include "vram_physical.hpp"
+ 
+ #include "deepseek4.hpp"
++#include "ernie55.hpp"
+ #include "gemma4.hpp"
+ #include "glm5next.hpp"
+ #include "kolibri1.hpp"
+@@ -4683,6 +4684,7 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
+         if (qwen35) return std::make_unique<Qwen35>();
+         if (name == "gemma4") return std::make_unique<Gemma4>();
+         if (name == "deepseek4") return std::make_unique<DeepSeek4>();
++        if (name == "ernie5_5" || name == "ernie55") return std::make_unique<Ernie55>();   // the Xylolabs pack and a plain spelling
+         if (name == "lfm2moe") return std::make_unique<Lfm2Moe>();
+         if (name == "flint") return std::make_unique<Flint>();
+         if (name == "kolibri1") return std::make_unique<Kolibri1>();
+diff --git a/engine/src/poly/ernie55.cpp b/engine/src/poly/ernie55.cpp
+index bbd01d3..0eb33ae 100644
+--- a/engine/src/poly/ernie55.cpp
++++ b/engine/src/poly/ernie55.cpp
+@@ -189,9 +189,20 @@ void Ernie55::load_layer(int il) {
+ 
+ // The four streams' weights at the output are the last layer's, as in the code that runs them.
+ void Ernie55::on_loaded() {
+-    if (!kForwardPath)
+-        throw std::runtime_error(
+-            "ernie55: the file's geometry and tensors check out; the forward path of this port is not written yet");
++    if (!kForwardPath) throw std::runtime_error(kUnwritten);
+ }
+ 
++int Ernie55::widest() const {
++    return std::max({q_rank_, o_groups_ * o_rank_, n_head_ * head_dim_, n_head_ * (mla_qk_nope_ + n_rot_)});
++}
++
++// The per-layer and per-token entry points: every one of them refuses, so a run says what is missing instead of
++// producing tokens no kernel computed.
++void Ernie55::layer_head(Layer&, int, int) { throw std::runtime_error(kUnwritten); }
++void Ernie55::layer_tail(Layer&, int, int) { throw std::runtime_error(kUnwritten); }
++void Ernie55::output_rows(int, int, float*) { throw std::runtime_error(kUnwritten); }
++void Ernie55::route(int, const float*, int32_t, int*, float*, float*) const { throw std::runtime_error(kUnwritten); }
++void Ernie55::moe_shared(const Layer&, int, int) { throw std::runtime_error(kUnwritten); }
++void Ernie55::save_layer(int, int64_t, uint8_t*) { throw std::runtime_error(kUnwritten); }
++
+ }  // namespace strata::poly
+diff --git a/engine/src/poly/ernie55.hpp b/engine/src/poly/ernie55.hpp
+index b746710..cadf646 100644
+--- a/engine/src/poly/ernie55.hpp
++++ b/engine/src/poly/ernie55.hpp
+@@ -30,12 +30,32 @@ protected:
+     void assign_scratch() override {}
+     void on_loaded() override;
+ 
++    // Still abstract until stage 2: these are declared so the architecture can be dispatched to and refuse, and the
++    // ones a load reads hand back the shape the caches will have rather than a plausible-looking zero.
++    size_t recurrent_floats() const override { return 0; }
++    size_t card_row_bytes() const override { return 0; }
++    void save_card_rows(int64_t, int64_t, uint8_t*) override {}
++    void load_card_rows(const uint8_t*, int64_t, int64_t, int64_t, int64_t) override {}
++    int widest() const override;
++    int streams() const override { return kHc; }
++
++    void layer_head(Layer& L, int il, int n) override;
++    void layer_tail(Layer& L, int il, int n) override;
++    void output_rows(int first, int rows, float* h) override;
++    void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
++    void moe_shared(const Layer& L, int il, int n) override;
++    void save_layer(int il, int64_t pos, uint8_t* dst) override;
++
+ private:
+     /// A layer's history: compressed rows from a 128-to-1 squeeze, or every position in an MLA latent.
+     enum class Kind : int { kCompressed = 0, kMla = 1 };
+ 
+     bool layer_kind(int il) const { return kind_[(size_t) il] == Kind::kMla; }
+ 
++    static constexpr int kHc = 4;   ///< residual streams; kernels.cu is written for four
++    static constexpr const char* kUnwritten =
++        "ernie55: the forward path of this port is not written yet";
++
+     std::vector<Kind> kind_;   ///< one a layer, from attention.compress_ratios
+ 
+     int n_head_ = 0;          ///< 64 in both kinds
+-- 
+2.56.1
+

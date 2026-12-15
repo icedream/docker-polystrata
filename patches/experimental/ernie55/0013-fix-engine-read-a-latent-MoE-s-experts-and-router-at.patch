@@ -1,0 +1,404 @@
+From bdd3cc10742bcae98d0f553665ef378405e1851c Mon Sep 17 00:00:00 2001
+From: Carl Kittelberger <icedream@icedream.pw>
+Date: Mon, 14 Dec 2026 23:37:49 +0100
+Subject: [PATCH 13/17] fix(engine): read a latent MoE's experts and router at
+ the family's widths
+
+The routed-expert launches, the batched prompt path, the deferred sums and
+--expert-gpu still multiplied and copied at n_embd_ where moe_in() is the
+expert's true input and output width, and the host's copy of the router's
+scores and route()'s rows assumed one value an expert where router_out()
+gives two, so a split-feature family scored every row on half the logits.
+
+Upstream-PR: none
+---
+ engine/src/poly/engine.cpp      | 126 ++++++++++++++++----------------
+ engine/src/poly/expert_card.cpp |   2 +-
+ 2 files changed, 66 insertions(+), 62 deletions(-)
+
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index 3c7e4df..dec504c 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -10991,7 +10991,7 @@ void Engine::moe_router(const Layer& L, int n) {
+     if ((whole_rec_ || direct_bell_pass_) && bell_) return;
+ #endif
+     if (!ahead && !router_rows_to_host(n)) return;
+-    copy2(rl_, h_rl_, n * n_expert_, xn_, h_x_, n * n_embd_, st_);
++    copy2(rl_, h_rl_, n * router_out(), xn_, h_x_, n * n_embd_, st_);
+     if (!ahead) return;
+     float* d = ahead_dev_ + part * 16 * ne;   // pool_ahead()
+     lin(layers_[(size_t) j].gate_inp, xn_, d, n, xq_);
+@@ -12038,7 +12038,7 @@ void Engine::route_host_batch(const Layer& L, int il, int at, int m, bool allow_
+         return;
+     }
+     if (consensus_routing_active(il, m)) {
+-        route_consensus(L, h_rl_ + (size_t) at * n_expert_, m, ids_of, w_of, stride);
++        route_consensus(L, h_rl_ + (size_t) at * router_out(), m, ids_of, w_of, stride);
+         return;
+     }
+     const bool spread = allow_spread && m > 1 && opt_.cache_bias <= 0.f &&
+@@ -12046,7 +12046,7 @@ void Engine::route_host_batch(const Layer& L, int il, int at, int m, bool allow_
+     const auto route_row = [&](int t) {
+         int* ids = ids_of + (size_t) t * stride;
+         float* w = w_of + (size_t) t * stride;
+-        const float* scores = h_rl_ + (size_t) (at + t) * n_expert_;
++        const float* scores = h_rl_ + (size_t) (at + t) * router_out();
+         float* tmp = route_tmp_.data() + (size_t) (spread ? t : 0) * 2 * n_expert_;
+         if (opt_.cache_bias > 0.f && !all_cached() && !block_pass_)
+             route_cached(L, il, scores, tok_ ? tok_[at + t] : -1, ids, w, tmp);
+@@ -12415,14 +12415,16 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
+                 }
+                 // a mixed layer's gate and up are each a matrix of n_ff rows of its own type, up's into the second half
+                 const int gu_rows = L.mixed() ? n_ff_exp_ : 2 * n_ff_exp_;
+-                const bool one = m > 1 && kernels::native_mmvq_slots((int) L.gu_type, gate_up, m, n_embd_, gu_rows, st_);
++                const bool one =
++                    m > 1 && kernels::native_mmvq_slots((int) L.gu_type, gate_up, m, moe_in(), gu_rows, st_);
+                 for (int j = 0; j < m && !one; ++j)
+-                    kernels::native_mmvq((int) L.gu_type, gate_up.w[j], gate_up.x[j], gate_up.y[j], n_embd_, gu_rows, 1,
+-                                         st_);
++                    kernels::native_mmvq((int) L.gu_type, gate_up.w[j], gate_up.x[j], gate_up.y[j], moe_in(), gu_rows,
++                                         1, st_);
+                 if (L.mixed()) {
+-                    const bool one_u = m > 1 && kernels::native_mmvq_slots((int) L.u_type, up, m, n_embd_, n_ff_exp_, st_);
++                    const bool one_u =
++                        m > 1 && kernels::native_mmvq_slots((int) L.u_type, up, m, moe_in(), n_ff_exp_, st_);
+                     for (int j = 0; j < m && !one_u; ++j)
+-                        kernels::native_mmvq((int) L.u_type, up.w[j], up.x[j], up.y[j], n_embd_, n_ff_exp_, 1, st_);
++                        kernels::native_mmvq((int) L.u_type, up.w[j], up.x[j], up.y[j], moe_in(), n_ff_exp_, 1, st_);
+                 }
+                 ExpertScales es = expert_scales(L);
+                 for (int j = 0; j < m && (es.gate || es.up); ++j) es.e[j] = cached[i0 + j].e;
+@@ -12430,9 +12432,9 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
+                 else if (gelu_) geglu_rows(g_, h_, n_ff_exp_, m, st_, &es);
+                 else swiglu_clamp_rows(g_, h_, n_ff_exp_, m, limit, st_, &es);
+                 kernels::native_quantize_q8_1(h_, q8_, n_ff_exp_, m, st_);
+-                if (!(m > 1 && kernels::native_mmvq_slots((int) L.d_type, down, m, n_ff_exp_, n_embd_, st_)))
++                if (!(m > 1 && kernels::native_mmvq_slots((int) L.d_type, down, m, n_ff_exp_, moe_in(), st_)))
+                     for (int j = 0; j < m; ++j)
+-                        kernels::native_mmvq((int) L.d_type, down.w[j], down.x[j], down.y[j], n_ff_exp_, n_embd_, 1,
++                        kernels::native_mmvq((int) L.d_type, down.w[j], down.x[j], down.y[j], n_ff_exp_, moe_in(), 1,
+                                              st_);
+                 for (int j = 0; j < m; ++j) {
+                     const Cached& c = cached[i0 + j];
+@@ -12440,7 +12442,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
+                     sum.x[k] = down.y[j];
+                     sum.acc[k] = fo_ + (size_t) c.row * e_row;
+                     sum.w[k] = c.w;
+-                    if (k == kSumRows - 1 || i0 + j == n_cached - 1) add_scaled(sum, k + 1, n_embd_, st_);
++                    if (k == kSumRows - 1 || i0 + j == n_cached - 1) add_scaled(sum, k + 1, moe_in(), st_);
+                 }
+             }
+ #if defined(STRATA_GPU_METAL)
+@@ -12548,7 +12550,7 @@ bool Engine::can_defer_step(int il) const {
+ void Engine::apply_deferred(int prev_il, int prev_pass, int cur_il, const float* def, int n) {
+     (void) prev_il, (void) prev_pass, (void) cur_il;
+     if (!def || n <= 0) return;
+-    axpy(def, 1.f, fo_, n * n_embd_, true, st_);
++    axpy(def, 1.f, fo_, n * moe_in(), true, st_);
+ }
+ 
+ #if !defined(STRATA_GPU_METAL)
+@@ -12906,14 +12908,15 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
+                 down.y[j] = d_ + (size_t) ((i0 + j) % kSumRows) * e_row;
+             }
+             const int gu_rows = L.mixed() ? n_ff_exp_ : 2 * n_ff_exp_;
+-            const bool one = m > 1 && kernels::native_mmvq_slots((int) L.gu_type, gate_up, m, n_embd_, gu_rows, st_);
++            const bool one =
++                m > 1 && kernels::native_mmvq_slots((int) L.gu_type, gate_up, m, moe_in(), gu_rows, st_);
+             for (int j = 0; j < m && !one; ++j)
+-                kernels::native_mmvq((int) L.gu_type, gate_up.w[j], gate_up.x[j], gate_up.y[j], n_embd_, gu_rows, 1,
++                kernels::native_mmvq((int) L.gu_type, gate_up.w[j], gate_up.x[j], gate_up.y[j], moe_in(), gu_rows, 1,
+                                      st_);
+             if (L.mixed()) {
+-                const bool one_u = m > 1 && kernels::native_mmvq_slots((int) L.u_type, up, m, n_embd_, n_ff_exp_, st_);
++                const bool one_u = m > 1 && kernels::native_mmvq_slots((int) L.u_type, up, m, moe_in(), n_ff_exp_, st_);
+                 for (int j = 0; j < m && !one_u; ++j)
+-                    kernels::native_mmvq((int) L.u_type, up.w[j], up.x[j], up.y[j], n_embd_, n_ff_exp_, 1, st_);
++                    kernels::native_mmvq((int) L.u_type, up.w[j], up.x[j], up.y[j], moe_in(), n_ff_exp_, 1, st_);
+             }
+             ExpertScales es = expert_scales(L);
+             for (int j = 0; j < m && (es.gate || es.up); ++j) es.e[j] = cached[(size_t) (i0 + j)].e;
+@@ -12921,16 +12924,16 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
+             else if (gelu_) geglu_rows(g_, h_, n_ff_exp_, m, st_, &es);
+             else swiglu_clamp_rows(g_, h_, n_ff_exp_, m, limit, st_, &es);
+             kernels::native_quantize_q8_1(h_, q8_, n_ff_exp_, m, st_);
+-            if (!(m > 1 && kernels::native_mmvq_slots((int) L.d_type, down, m, n_ff_exp_, n_embd_, st_)))
++            if (!(m > 1 && kernels::native_mmvq_slots((int) L.d_type, down, m, n_ff_exp_, moe_in(), st_)))
+                 for (int j = 0; j < m; ++j)
+-                    kernels::native_mmvq((int) L.d_type, down.w[j], down.x[j], down.y[j], n_ff_exp_, n_embd_, 1, st_);
++                    kernels::native_mmvq((int) L.d_type, down.w[j], down.x[j], down.y[j], n_ff_exp_, moe_in(), 1, st_);
+             for (int j = 0; j < m; ++j) {
+                 const Cached& c = cached[(size_t) (i0 + j)];
+                 const int k = (i0 + j) % kSumRows;
+                 sum.x[k] = down.y[j];
+                 sum.acc[k] = fo_ + (size_t) c.row * e_row;
+                 sum.w[k] = c.w;
+-                if (k == kSumRows - 1 || i0 + j == n_cached - 1) add_scaled(sum, k + 1, n_embd_, st_);
++                if (k == kSumRows - 1 || i0 + j == n_cached - 1) add_scaled(sum, k + 1, moe_in(), st_);
+             }
+         }
+ #if defined(STRATA_GPU_METAL)
+@@ -13421,11 +13424,11 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
+     if (!fused_q8) {
+         // a mixed layer's gate and up are each a matrix of n_ff rows of its own type, up's into the second half
+         const kernels::MmvqIds gate_up{table, mmvq_ids, 0, xq_, xq_row, n_used_, g_, 2 * ff, lane_slots_, grp, grp != nullptr};
+-        kernels::native_mmvq_ids((int) L.gu_type, gate_up, rr, n_embd_, L.mixed() ? n_ff_exp_ : 2 * n_ff_exp_, st_);
++        kernels::native_mmvq_ids((int) L.gu_type, gate_up, rr, moe_in(), L.mixed() ? n_ff_exp_ : 2 * n_ff_exp_, st_);
+         if (L.mixed()) {
+             const kernels::MmvqIds up{table, mmvq_ids, L.gu_bytes, xq_, xq_row, n_used_, g_ + ff, 2 * ff, lane_slots_, grp,
+                                       grp != nullptr};
+-            kernels::native_mmvq_ids((int) L.u_type, up, rr, n_embd_, n_ff_exp_, st_);
++            kernels::native_mmvq_ids((int) L.u_type, up, rr, moe_in(), n_ff_exp_, st_);
+         }
+ 
+ #if !defined(STRATA_GPU_METAL)
+@@ -13465,11 +13468,11 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
+ #endif
+     if (!fused_q8) kernels::native_quantize_q8_1(h_, q8_, n_ff_exp_ * rr, 1, st_);   // the rows back to back, as one vector
+     const kernels::MmvqIds down{table, mmvq_ids, L.gu2(), q8_, kernels::native_q8_1_bytes(n_ff_exp_), 1, d_,
+-                                (size_t) n_embd_, lane_slots_, grp, grp != nullptr};
+-    kernels::native_mmvq_ids((int) L.d_type, down, rr, n_ff_exp_, n_embd_, st_);
++                                (size_t) moe_in(), lane_slots_, grp, grp != nullptr};
++    kernels::native_mmvq_ids((int) L.d_type, down, rr, n_ff_exp_, moe_in(), st_);
+     }
+     if (moe_sum_later(n)) moe_left_ = true;
+-    else moe_sum(d_, d_wts_, fo_, n_embd_, n_used_, n, st_);
++    else moe_sum(d_, d_wts_, fo_, moe_in(), n_used_, n, st_);
+ #if defined(STRATA_GPU_METAL)
+     if (rings_metal) {
+         ck(metal_bell::record_wait(static_cast<gpu::Stream>(st_), (uint64_t) (2 * bell_slot + 2)),
+@@ -13974,9 +13977,9 @@ void Engine::run_cpu_experts_pool(const Layer& L, int il, CpuExpert* host, int n
+         }
+         if (any_late) wait = make_pool_wait(L, il, host);
+     }
+-    cpu_experts(*workers_, host, n_host, rows, (int) L.gu_type, (int) L.u_type, (int) L.d_type, n_embd_, n_ff_exp_, hx,
+-                clamp_exp_[(size_t) il], gelu_, out, nullptr, any_late ? late : nullptr, any_late ? &wait : nullptr,
+-                situ_beta_, situ_lb_);
++    cpu_experts(*workers_, host, n_host, rows, (int) L.gu_type, (int) L.u_type, (int) L.d_type, moe_in(), n_ff_exp_,
++                hx, clamp_exp_[(size_t) il], gelu_, out, nullptr, any_late ? late : nullptr,
++                any_late ? &wait : nullptr, situ_beta_, situ_lb_);
+ }
+ 
+ void Engine::sync_st(const char* what) {
+@@ -15904,9 +15907,9 @@ void Engine::moe_rows(Layer& L, int il, int n) {
+         copy2(d_ids_, h_ids_, rr, d_wts_, w, rr, st_);
+         if (spare) copy2(xn_, h_x_, n * n_embd_, nullptr, nullptr, 0, st_);
+     } else if (spare) {
+-        copy2(rl_, h_rl_, n * n_expert_, xn_, h_x_, n * n_embd_, st_);
++        copy2(rl_, h_rl_, n * router_out(), xn_, h_x_, n * n_embd_, st_);
+     } else {
+-        ck(cudaMemcpyAsync(h_rl_, rl_, (size_t) n * n_expert_ * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
++        ck(cudaMemcpyAsync(h_rl_, rl_, (size_t) n * router_out() * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+            "router");
+     }
+     ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+@@ -16064,7 +16067,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
+         float* bbuf = pbias ? prefill_bias_tmp_.data() + (size_t) p * n_expert_ : nullptr;
+         const int end = (int) ((int64_t) n * (p + 1) / parts);
+         for (int t = (int) ((int64_t) n * p / parts); t < end; ++t) {
+-            const float* sc = h_rl_ + (size_t) t * n_expert_;
++            const float* sc = h_rl_ + (size_t) t * router_out();
+             const int32_t tok = tok_ ? tok_[t] : -1;
+             int32_t* id = ids_.data() + (size_t) t * n_used_;
+             float* wt = w + (size_t) t * n_used_;
+@@ -16399,23 +16402,23 @@ void Engine::moe_rows(Layer& L, int il, int n) {
+     // Gate and up read each token's row once for every expert it chose: where the product can read rows by index,
+     // the call's n rows are quantized once and each expert's rows read by token, where they were quantized once an
+     // expert (rg rows), 8 times the work for Qwen3.6.
+-    const bool by_token = Mmq::reads_by_index(gt, n_embd_) && (!L.mixed() || Mmq::reads_by_index(ut, n_embd_));
++    const bool by_token = Mmq::reads_by_index(gt, moe_in()) && (!L.mixed() || Mmq::reads_by_index(ut, moe_in()));
+     const int32_t* tok_of = by_token ? d_tok : nullptr;
+     const int64_t q_rows = by_token ? n : rg;
+     const auto up_mul = [&](const uint8_t* w, size_t stride, int m, const int32_t* bounds, int64_t most) {
+         if (L.mixed())
+-            mmq_->mul(w + L.gu_bytes, ut, ff, n_embd_, stride, m, mqu_, bounds, iota_, q_rows, most, gu_ + ff, ff2, st_,
+-                      tok_of);
++            mmq_->mul(w + L.gu_bytes, ut, ff, moe_in(), stride, m, mqu_, bounds, iota_, q_rows, most, gu_ + ff, ff2,
++                      st_, tok_of);
+     };
+     // expert_tiles_ / metal_mul_at_: the cached experts' slots as offsets from the lowest one, for a launch a class (Mmq::mul_at())
+     const uint8_t* slot0 = nullptr;
+ #if defined(STRATA_GPU_METAL)
+     bool by_at = metal_mul_at_ && d_slot_at_ && h_slot_at_ && exp_ && exp_at_ > 0 && n_cached > 0 &&
+-                 !L.mixed() && mm_rows_active(n_embd_) && mm_rows_active(ff);
++                 !L.mixed() && mm_rows_active(moe_in()) && mm_rows_active(ff);
+ #else
+     const bool nv4_at = Mmq::nvfp4_fast();
+     const auto takes_at = [&](int t, int64_t cols) { return Mmq::int8(t, cols) || (nv4_at && Mmq::nvfp4(t, cols)); };
+-    bool by_at = d_slot_at_ && n_cached > 0 && !L.mixed() && takes_at(gt, n_embd_) && takes_at(dt, ff);
++    bool by_at = d_slot_at_ && n_cached > 0 && !L.mixed() && takes_at(gt, moe_in()) && takes_at(dt, ff);
+ #endif
+     if (by_at) {
+ #if defined(STRATA_GPU_METAL)
+@@ -16495,7 +16498,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
+ #else
+         if (n_cpu > 0 || prefill_pruned > 0)
+ #endif
+-            ck(cudaMemsetAsync(dx_, 0, (size_t) rr * n_embd_ * sizeof(float), cs(st_)), "expert rows");
++            ck(cudaMemsetAsync(dx_, 0, (size_t) rr * moe_in() * sizeof(float), cs(st_)), "expert rows");
+ #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+         const bool mxfp8_cached =
+             L.mxfp8_slots && n_cached > 0 && n_cached <= moe_mxfp8::kMaxExperts && !(situ_beta_ > 0) &&
+@@ -16545,12 +16548,13 @@ void Engine::moe_rows(Layer& L, int il, int n) {
+                 moe_mxfp8::run_prefill(dn, st_);
+             }
+             // If staged Q8_0 experts follow, quantize xn_ into mq_ for MMQ now.
+-            if (rg > rc) Mmq::quantize(xn_, tok_of ? nullptr : d_tok, mq_, gt, n_embd_, n_embd_, q_rows, st_);
++            if (rg > rc) Mmq::quantize(xn_, tok_of ? nullptr : d_tok, mq_, gt, moe_in(), moe_in(), q_rows, st_);
+         } else
+ #endif
+         {
+-        if (rg > 0) Mmq::quantize(xn_, tok_of ? nullptr : d_tok, mq_, gt, n_embd_, n_embd_, q_rows, st_);
+-        if (rg > 0 && L.mixed()) Mmq::quantize(xn_, tok_of ? nullptr : d_tok, mqu_, ut, n_embd_, n_embd_, q_rows, st_);
++        if (rg > 0) Mmq::quantize(xn_, tok_of ? nullptr : d_tok, mq_, gt, moe_in(), moe_in(), q_rows, st_);
++        if (rg > 0 && L.mixed())
++            Mmq::quantize(xn_, tok_of ? nullptr : d_tok, mqu_, ut, moe_in(), moe_in(), q_rows, st_);
+ 
+         // The cached experts whose slots lie one behind the other are the matrices of one launch, as the experts of
+         // a staging round are; a launch for each class that has rows among them.  The cache is filled a layer's
+@@ -16603,12 +16607,12 @@ void Engine::moe_rows(Layer& L, int il, int n) {
+             for (const Run& r : runs_) {
+ #if defined(STRATA_GPU_SYCL)
+                 if (swi) {
+-                    mmq_->mul_swiglu(slot_of(r.j), gt, gu_rows, n_embd_, L.slot_bytes, r.m, mq_,
++                    mmq_->mul_swiglu(slot_of(r.j), gt, gu_rows, moe_in(), L.slot_bytes, r.m, mq_,
+                                      d_cb + (size_t) r.c * cb_row + r.j, iota_, q_rows, r.most, mq2_, rc, limit, st_);
+                     continue;
+                 }
+ #endif
+-                mmq_->mul(slot_of(r.j), gt, gu_rows, n_embd_, L.slot_bytes, r.m, mq_, d_cb + (size_t) r.c * cb_row + r.j,
++                mmq_->mul(slot_of(r.j), gt, gu_rows, moe_in(), L.slot_bytes, r.m, mq_, d_cb + (size_t) r.c * cb_row + r.j,
+                           iota_, q_rows, r.most, gu_, ff2, st_, tok_of);
+                 up_mul(slot_of(r.j), L.slot_bytes, r.m, d_cb + (size_t) r.c * cb_row + r.j, r.most);
+             }
+@@ -16634,22 +16638,22 @@ void Engine::moe_rows(Layer& L, int il, int n) {
+         }
+         if (by_at) {
+             each_class_at([&](int g0, int m, int most) {
+-                mul_at(slot0 + gu2, g0, dt, n_embd_, ff, m, mq2_, d_place, rc, most, dx_, n_embd_, nullptr);
++                mul_at(slot0 + gu2, g0, dt, moe_in(), ff, m, mq2_, d_place, rc, most, dx_, moe_in(), nullptr);
+             });
+         } else {
+             for (const Run& r : runs_) {
+ #if defined(STRATA_GPU_SYCL)
+                 if (dxh) {
+-                    mmq_->mul_half(slot_of(r.j) + gu2, dt, n_embd_, ff, L.slot_bytes, r.m, mq2_,
+-                                   d_cb + (size_t) r.c * cb_row + r.j, d_place, rc, r.most, dx_, n_embd_, st_);
++                    mmq_->mul_half(slot_of(r.j) + gu2, dt, moe_in(), ff, L.slot_bytes, r.m, mq2_,
++                                   d_cb + (size_t) r.c * cb_row + r.j, d_place, rc, r.most, dx_, moe_in(), st_);
+                     continue;
+                 }
+ #endif
+-                mmq_->mul(slot_of(r.j) + gu2, dt, n_embd_, ff, L.slot_bytes, r.m, mq2_,
+-                          d_cb + (size_t) r.c * cb_row + r.j, d_place, rc, r.most, dx_, n_embd_, st_);
++                mmq_->mul(slot_of(r.j) + gu2, dt, moe_in(), ff, L.slot_bytes, r.m, mq2_,
++                          d_cb + (size_t) r.c * cb_row + r.j, d_place, rc, r.most, dx_, moe_in(), st_);
+             }
+         }
+-        if (guard && rc > 0) scale_rows(dx_, n_embd_, n_embd_, rc, d_place, hf_, false, st_);
++        if (guard && rc > 0) scale_rows(dx_, moe_in(), moe_in(), rc, d_place, hf_, false, st_);
+         }
+ 
+ #if defined(STRATA_GPU_METAL)
+@@ -16742,7 +16746,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
+                 each_class([&](int k, int top) {
+                     const int32_t* b =
+                         n_tile == 1 ? d_bounds + g0 : d_tb + (size_t) k * tile_row + (size_t) (g0 - n_cached + r);
+-                    mmq_->mul(sb, gt, gu_rows, n_embd_, step, m, mq_, b, iota_, q_rows, top, gu_, ff2, st_, tok_of);
++                    mmq_->mul(sb, gt, gu_rows, moe_in(), step, m, mq_, b, iota_, q_rows, top, gu_, ff2, st_, tok_of);
+                     up_mul(sb, step, m, b, top);
+                 });
+                 ExpertScales er = es;
+@@ -16777,10 +16781,10 @@ void Engine::moe_rows(Layer& L, int il, int n) {
+                 each_class([&](int k, int top) {
+                     const int32_t* b = (n_tile == 1 ? d_rel + (g0 - n_cached + r)
+                                                     : d_tb + (size_t) (n_tile + k) * tile_row + (size_t) (g0 - n_cached + r));
+-                    mmq_->mul(sb + down_at, dt, n_embd_, ff, L.d_bytes, m, mq2_, b, d_place + r0, rows, top, dx_,
+-                              n_embd_, st_);
++                    mmq_->mul(sb + down_at, dt, moe_in(), ff, L.d_bytes, m, mq2_, b, d_place + r0, rows, top, dx_,
++                              moe_in(), st_);
+                 });
+-                if (guard) scale_rows(dx_, n_embd_, n_embd_, rows, d_place + r0, hf_ + r0, false, st_);
++                if (guard) scale_rows(dx_, moe_in(), moe_in(), rows, d_place + r0, hf_ + r0, false, st_);
+                 ck(cudaEventRecord((cudaEvent_t) ev_slot_free_[slot], cs(st_)), "expert staging");
+                 mstage_ev_recorded_[slot] = true;
+                 ck(gpu::metal::submit(cs(st_)), "expert staging");
+@@ -16917,7 +16921,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
+             };
+             each_class([&](int k, int top) {
+                 const int32_t* b = n_tile == 1 ? d_bounds + g0 : d_tb + (size_t) k * tile_row + (size_t) (g0 - n_cached + r);
+-                mmq_->mul(sb, gt, gu_rows, n_embd_, step, m, mq_, b, iota_, q_rows, top, gu_, ff2, st_, tok_of);
++                mmq_->mul(sb, gt, gu_rows, moe_in(), step, m, mq_, b, iota_, q_rows, top, gu_, ff2, st_, tok_of);
+                 up_mul(sb, step, m, b, top);
+             });
+             ExpertScales er = es;
+@@ -16949,15 +16953,15 @@ void Engine::moe_rows(Layer& L, int il, int n) {
+                                                 : d_tb + (size_t) (n_tile + k) * tile_row + (size_t) (g0 - n_cached + r));
+ #if defined(STRATA_GPU_SYCL)
+                 if (dxh) {
+-                    mmq_->mul_half(sb + down_at, dt, n_embd_, ff, L.d_bytes, m, mq2_, b, d_place + r0, rows, top, dx_,
+-                                   n_embd_, st_);
++                    mmq_->mul_half(sb + down_at, dt, moe_in(), ff, L.d_bytes, m, mq2_, b, d_place + r0, rows, top, dx_,
++                                   moe_in(), st_);
+                     return;
+                 }
+ #endif
+-                mmq_->mul(sb + down_at, dt, n_embd_, ff, L.d_bytes, m, mq2_, b, d_place + r0, rows, top, dx_, n_embd_,
++                mmq_->mul(sb + down_at, dt, moe_in(), ff, L.d_bytes, m, mq2_, b, d_place + r0, rows, top, dx_, moe_in(),
+                           st_);
+             });
+-            if (guard) scale_rows(dx_, n_embd_, n_embd_, rows, d_place + r0, hf_ + r0, false, st_);
++            if (guard) scale_rows(dx_, moe_in(), moe_in(), rows, d_place + r0, hf_ + r0, false, st_);
+ #if defined(STRATA_GPU_METAL)
+             if (metal_ring) {
+                 ck(gpu::metal::submit(cs(st_)), "expert staging");
+@@ -17001,7 +17005,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
+ #if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
+     if (sme_active) {
+         card();
+-        if (rg > 0) moe_sum(dx_, d_w, fo_, n_embd_, n_used_, n, st_);
++        if (rg > 0) moe_sum(dx_, d_w, fo_, moe_in(), n_used_, n, st_);
+         // Commit GPU MoE command buffer immediately without blocking CPU so Apple Silicon GPU runs GPU experts
+         // concurrently with CPU SME2.
+         ck(gpu::metal::submit(cs(st_)), "sme gpu submit");
+@@ -17073,8 +17077,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
+             sync_st("expert staging");
+             done = Clock::now();
+         });
+-        cpu_experts(*workers_, host_.data(), (int) host_.size(), n, gt, ut, dt, n_embd_, n_ff_exp_, h_x_, limit, gelu_,
+-                    h_cpu_, nullptr, nullptr, nullptr, situ_beta_, situ_lb_);
++        cpu_experts(*workers_, host_.data(), (int) host_.size(), n, gt, ut, dt, moe_in(), n_ff_exp_, h_x_, limit,
++                    gelu_, h_cpu_, nullptr, nullptr, nullptr, situ_beta_, situ_lb_);
+         const double cpu = ms_since(start);
+         behind.wait();
+         const double gpu = std::chrono::duration<double, std::milli>(done - start).count();
+@@ -17087,10 +17091,10 @@ void Engine::moe_rows(Layer& L, int il, int n) {
+         }
+     }
+ #if defined(STRATA_GPU_SYCL)
+-    if (dxh) moe_sum_half(dx_, d_w, fo_, n_embd_, n_used_, n, st_);
++    if (dxh) moe_sum_half(dx_, d_w, fo_, moe_in(), n_used_, n, st_);
+     else
+ #endif
+-        moe_sum(dx_, d_w, fo_, n_embd_, n_used_, n, st_);
++        moe_sum(dx_, d_w, fo_, moe_in(), n_used_, n, st_);
+     if (n_cpu > 0) moe_add(n);
+     if (ahead && holds >= 0) {
+         staged_.assign(group_.begin() + round_[(size_t) holds], group_.begin() + round_[(size_t) holds + 1]);
+diff --git a/engine/src/poly/expert_card.cpp b/engine/src/poly/expert_card.cpp
+index f8dabe8..e470790 100644
+--- a/engine/src/poly/expert_card.cpp
++++ b/engine/src/poly/expert_card.cpp
+@@ -208,7 +208,7 @@ void Engine::fill_expert_card() {
+         throw std::runtime_error("--expert-gpu " + std::to_string(opt_.expert_gpu) + ": this process sees " +
+                                  std::to_string(cards) + " CUDA device(s) and runs the model on device " +
+                                  std::to_string(here) + "; name another one");
+-    ecard_ = std::make_unique<ExpertCard>(opt_.expert_gpu, n_layer_, n_expert_, n_embd_, n_ff_exp_);
++    ecard_ = std::make_unique<ExpertCard>(opt_.expert_gpu, n_layer_, n_expert_, moe_in(), n_ff_exp_);
+     struct Cand {
+         int il, e;
+         size_t bytes;
+-- 
+2.56.1
+

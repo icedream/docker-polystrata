@@ -1,0 +1,30 @@
+From 571669daed4189af4d0516bf963b7c4ff1e137bf Mon Sep 17 00:00:00 2001
+From: Carl Kittelberger <icedream@icedream.pw>
+Date: Mon, 14 Dec 2026 22:31:35 +0100
+Subject: [PATCH 10/17] fix(ernie55): give every layer an unbounded SwiGLU
+ limit
+
+The expert path reads clamp_exp_[layer] on every call. Every other family assigns the array in load(); this one left it empty, so the first routed-expert call indexed a null vector. The architecture clamps only the shared expert's weight sum, inside its own kernel, so INFINITY is the right value.
+
+Upstream-PR: none
+---
+ engine/src/poly/ernie55.cpp | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/engine/src/poly/ernie55.cpp b/engine/src/poly/ernie55.cpp
+index ac7d3ef..64923e0 100644
+--- a/engine/src/poly/ernie55.cpp
++++ b/engine/src/poly/ernie55.cpp
+@@ -72,6 +72,9 @@ void Ernie55::load_geometry() {
+     n_dense_ = shape_i("leading_dense_block_count");
+     situ_beta_ = shape_f("activation.situ_beta");
+     situ_lb_ = shape_f("activation.situ_linear_beta");
++    // No SwiGLU limit: the architecture clamps only the shared expert's weight sum, inside its own kernel.
++    clamp_exp_.assign((size_t) n_layer_, INFINITY);
++    clamp_shexp_ = clamp_exp_;
+ 
+     need(hc_ == kHc, "hyper_connection.count is not 4");
+     need(shape_i("attention.head_count_kv") == 1, "more than one key head");
+-- 
+2.56.1
+

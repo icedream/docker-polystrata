@@ -1,0 +1,75 @@
+From ca357c478da216ceb4d59f4da6f4eb8b04da473c Mon Sep 17 00:00:00 2001
+From: Carl Kittelberger <icedream@icedream.pw>
+Date: Mon, 14 Dec 2026 22:16:12 +0100
+Subject: [PATCH 07/17] fix(ernie55): lay a situ FFN's gate and up out the way
+ situ_rows reads them
+
+situ_rows() takes a row's up matrix where its gate ends, so two lin_pair() buffers left the up half unread and the dense layer's FFN used whatever was there.
+
+Upstream-PR: none
+---
+ engine/src/poly/ernie55.cpp | 19 ++++++++++++++++---
+ engine/src/poly/ernie55.hpp |  3 +++
+ 2 files changed, 19 insertions(+), 3 deletions(-)
+
+diff --git a/engine/src/poly/ernie55.cpp b/engine/src/poly/ernie55.cpp
+index e1536a9..e41ec39 100644
+--- a/engine/src/poly/ernie55.cpp
++++ b/engine/src/poly/ernie55.cpp
+@@ -307,6 +307,9 @@ void Ernie55::assign_scratch() {
+     gt_ = fbuf(gate);
+     ckv_ = fbuf(n * head_dim_);
+     cscore_ = fbuf(n * head_dim_);
++    const size_t ff = (size_t) std::max(n_ff_, n_ff_shexp_);
++    gu_ = fbuf(2 * ff);
++    hf_ = fbuf(ff);
+ }
+ 
+ int Ernie55::keep_rows(const Block& B) const { return B.ratio - 1; }
+@@ -417,9 +420,19 @@ void Ernie55::layer_head(Layer& L, int il, int n) {
+ 
+ // The leading layers' FFN: situ on the gate and the up matrix together, then down.
+ void Ernie55::dense_ffn(Block& B, int n) {
+-    lin_pair(B.ffn_gate, B.ffn_up, xn_, g_, u_, n, xq_);
+-    situ_rows(g_, h_, n_ff_, n, situ_beta_, situ_lb_, st_, nullptr, nullptr);
+-    lin(B.ffn_down, h_, fo_, n);
++    situ_ffn(B.ffn_gate, B.ffn_up, B.ffn_down, xn_, fo_, n_ff_, n_embd_, n);
++}
++
++// A situ FFN of `rows` tokens.  situ_rows() reads a row's up matrix where its gate ends, so the two launches write one
++// row of 2 * n_ff values and a row at a time is the shape that keeps that layout for a batch too.
++void Ernie55::situ_ffn(const Dev& gate, const Dev& up, const Dev& down, const float* x, float* y, int n_ff, int out,
++                       int rows) {
++    for (int t = 0; t < rows; ++t) {
++        lin(gate, x + (size_t) t * gate.n_in, gu_, 1);
++        lin(up, x + (size_t) t * gate.n_in, gu_ + n_ff, 1);
++        situ_rows(gu_, hf_, n_ff, 1, situ_beta_, situ_lb_, st_, nullptr, nullptr);
++        lin(down, hf_, y + (size_t) t * out, 1);
++    }
+ }
+ 
+ }  // namespace strata::poly
+diff --git a/engine/src/poly/ernie55.hpp b/engine/src/poly/ernie55.hpp
+index 8c4c161..e794967 100644
+--- a/engine/src/poly/ernie55.hpp
++++ b/engine/src/poly/ernie55.hpp
+@@ -81,6 +81,7 @@ private:
+ 
+     void attention(Block& B, int64_t pos, int n);
+     void dense_ffn(Block& B, int n);
++    void situ_ffn(const Dev& gate, const Dev& up, const Dev& down, const float* x, float* y, int n_ff, int out, int rows);
+     void squeeze(Block& B, Squeeze& S, int64_t pos, int n);
+     void out_proj(Block& B, int n);
+     void pair(const Dev& a, const Dev& b, float* ya, float* yb, int n);
+@@ -109,6 +110,8 @@ private:
+     float *mix_ = nullptr, *hcw_ = nullptr;
+     float *t1_ = nullptr, *qr_ = nullptr, *q_ = nullptr, *kv_ = nullptr, *att_ = nullptr, *mx_ = nullptr;
+     float *oa_ = nullptr, *ob_ = nullptr, *gt_ = nullptr, *ckv_ = nullptr, *cscore_ = nullptr;
++    float* gu_ = nullptr;   ///< one row's gate and up back to back, which is how situ_rows() reads them
++    float* hf_ = nullptr;   ///< that row's situ output
+     int raw_ring_ = 0;
+     Rope rope_raw_;
+     Rope rope_comp_;
+-- 
+2.56.1
+

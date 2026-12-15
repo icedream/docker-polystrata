@@ -1,0 +1,429 @@
+From f0e1fa707bf07f0f74f0a03f51a636473734271a Mon Sep 17 00:00:00 2001
+From: Carl Kittelberger <icedream@icedream.pw>
+Date: Mon, 14 Dec 2026 22:00:39 +0100
+Subject: [PATCH 05/17] feat(ernie55): run the compressed layers' attention
+
+The window ring, the 128-to-1 compressor, the window and compressed rows read together, the head mix attn_vha makes, and the gated grouped output projection. The MLA layers and every layer's FFN still refuse, so a run stops in a sentence.
+
+Upstream-PR: none
+---
+ engine/include/strata/poly/kernels.hpp |   3 +
+ engine/src/poly/ernie55.cpp            | 210 ++++++++++++++++++++++++-
+ engine/src/poly/ernie55.hpp            |  42 ++++-
+ engine/src/poly/kernels.cu             |  20 +++
+ 4 files changed, 268 insertions(+), 7 deletions(-)
+
+diff --git a/engine/include/strata/poly/kernels.hpp b/engine/include/strata/poly/kernels.hpp
+index d18b1b1..9c0d5bc 100644
+--- a/engine/include/strata/poly/kernels.hpp
++++ b/engine/include/strata/poly/kernels.hpp
+@@ -72,6 +72,9 @@ int sum_threads(int n);
+ /// y = (x - mean) / sqrt(var + eps) * w + b.
+ void layer_norm(const float* x, const float* w, const float* b, float* y, int n, int rows, float eps, void* stream);
+ 
++/// The head mix of an ERNIE layer: y[:, h] = sum_g vha[h, g] * x[:, g], over the head axis of [dim, heads, n].
++void head_mix(const float* x, const float* vha, float* y, int dim, int heads, int n, void* stream);
++
+ /// The hyper-connection read.  r is a token's hc * n_embd residual streams.  Writes cur (n_embd) and hcw: post[hc]
+ /// then comb[hc * hc] (comb[dst + hc * src]), which hc_post reads.  `mix` is hc*(2+hc)+1 floats of scratch a token.
+ void hc_pre(const float* r, const float* fn, const float* scale, const float* base, float* mix, float* hcw,
+diff --git a/engine/src/poly/ernie55.cpp b/engine/src/poly/ernie55.cpp
+index cb442b2..8d8c034 100644
+--- a/engine/src/poly/ernie55.cpp
++++ b/engine/src/poly/ernie55.cpp
+@@ -6,6 +6,7 @@
+ #include "ernie55.hpp"
+ 
+ #include "runtime.hpp"
++#include "strata/kernels/native_mmvq.hpp"
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -15,9 +16,28 @@
+ namespace strata::poly {
+ namespace {
+ 
++namespace kernels = strata::kernels;
++
+ constexpr int kHc = 4;              // residual streams; kernels.cu is written for four
+ constexpr int kCompressRatio = 128; // positions a compressed row stands for
+ constexpr float kMinEps = 1e-7f;    // the RMS epsilon the file may not go under
++constexpr float kPi = 3.14159265358979323846f;
++
++// The arguments of ggml's rope_ext as the ERNIE graph gives them, and its rope_yarn_corr_dims().
++Rope make_rope(float base, int n_rot, float freq_scale, float ext_factor, int n_ctx_orig, float beta_fast,
++               float beta_slow) {
++    Rope r;
++    r.theta_scale = powf(base, -2.0f / (float) n_rot);
++    r.freq_scale = freq_scale;
++    r.ext_factor = ext_factor;
++    r.attn_factor = ext_factor == 0.0f ? 1.0f : 1.0f / (1.0f + 0.1f * logf(1.0f / freq_scale));
++    const auto corr = [&](float rot) {
++        return (float) n_rot * logf((float) n_ctx_orig / (rot * 2 * kPi)) / (2 * logf(base));
++    };
++    r.corr0 = std::max(0.0f, floorf(corr(beta_fast)));
++    r.corr1 = std::min((float) (n_rot - 1), ceilf(corr(beta_slow)));
++    return r;
++}
+ 
+ }  // namespace
+ 
+@@ -46,6 +66,7 @@ void Ernie55::load_geometry() {
+     mla_v_ = shape_i("attention.value_length_mla");
+     hc_ = shape_i("hyper_connection.count");
+     hc_eps_ = shape_f("hyper_connection.epsilon");
++    if (const MetaValue* it = find("hyper_connection.sinkhorn_iterations")) sinkhorn_ = (int) it->u;
+     latent_ = shape_i("expert_latent_length");
+     n_ff_ = shape_i("feed_forward_length");   // the leading dense layer's width; load_shape fills the experts' only
+     n_dense_ = shape_i("leading_dense_block_count");
+@@ -81,9 +102,24 @@ void Ernie55::load_geometry() {
+     }
+     need(n_mla > 0 && n_mla < n_layer_, "no layer or every layer keeps its positions");
+ 
++    // The window layers turn by rope.freq_base alone.  The compressed rows and the block's first position turn by the
++    // compressor's base with the file's YaRN scaling.
++    rope_raw_ = make_rope(shape_f("rope.freq_base"), n_rot_, 1.0f, 0.0f, 0, 0.0f, 0.0f);
++    const MetaValue* scaling = find("rope.scaling.type");
++    const MetaValue* factor = find("rope.scaling.factor");
++    const MetaValue* orig = find("rope.scaling.original_context_length");
++    const MetaValue* fast = find("rope.scaling.yarn_beta_fast");
++    const MetaValue* slow = find("rope.scaling.yarn_beta_slow");
++    const bool yarn_on = scaling && scaling->s == "yarn";
++    const float freq_scale = factor && factor->f > 0 ? (float) (1.0 / factor->f) : 1.0f;
++    rope_comp_ = make_rope(shape_f("attention.compress_rope_freq_base"), n_rot_, freq_scale, yarn_on ? 1.0f : 0.0f,
++                           orig ? (int) orig->u : 0, fast ? (float) fast->f : 32.0f, slow ? (float) slow->f : 1.0f);
++
+     const MetaValue* mm = find("logit_multimax");
+     need(mm && mm->type == MetaType::ARRAY && mm->items.size() == multimax_.size(), "logit_multimax is not 8 values");
+     for (size_t i = 0; i < multimax_.size(); ++i) multimax_[i] = (float) mm->items[i].f;
++
++    blocks_.assign((size_t) n_layer_, Block{});
+ }
+ 
+ // The tensors of one layer.  The widths are the file's own metadata against the file's own tensors, so a pack that
+@@ -113,6 +149,30 @@ void Ernie55::load_layer(int il) {
+     const int q_dim = mla ? n_head_ * mla_qk_ : n_head_ * head_dim_;
+     const int gate_dim = mla ? n_head_ * mla_v_ : o_groups_ * o_rank_;
+ 
++    Layer& L = layers_[(size_t) il];
++    Block& B = blocks_[(size_t) il];
++    auto f32 = [&](const char* name, int64_t a, int64_t b = 1) { return upload(tensor(il, name), blk(il, name), a, b, kF32); };
++    auto mat = [&](const char* name, int64_t a, int64_t b) { return upload(tensor(il, name), blk(il, name), a, b, kAnyMat); };
++
++    B.ratio = kind_[(size_t) il] == Kind::kMla ? 0 : kCompressRatio;
++    B.rope = B.ratio ? rope_comp_ : rope_raw_;
++    L.fixed = true;   // the launches read the position on the card when recorded; head_key() numbers their sizes
++    L.attn_norm = f32("attn_norm.weight", n_embd_);
++    L.ffn_norm = f32("ffn_norm.weight", n_embd_);
++    B.hc_attn_fn = f32("hc_attn_fn.weight", (int64_t) kHc * n_embd_, n_mix);
++    B.hc_attn_scale = f32("hc_attn_scale.weight", 3);
++    B.hc_attn_base = f32("hc_attn_base.weight", n_mix);
++    B.hc_ffn_fn = f32("hc_ffn_fn.weight", (int64_t) kHc * n_embd_, n_mix);
++    B.hc_ffn_scale = f32("hc_ffn_scale.weight", 3);
++    B.hc_ffn_base = f32("hc_ffn_base.weight", n_mix);
++
++    B.q_a = mat("attn_q_a.weight", n_embd_, q_rank_);
++    B.q_a_norm = f32("attn_q_a_norm.weight", q_rank_);
++    B.q_b = mat("attn_q_b.weight", q_rank_, q_dim);
++    B.sinks = f32("attn_sinks.weight", n_head_);
++    B.vha = f32("attn_vha.weight", n_head_, n_head_);
++    B.gate = mat("attn_gate.weight", q_rank_, gate_dim);
++
+     t1("attn_norm.weight", n_embd_);
+     t1("ffn_norm.weight", n_embd_);
+     t2("hc_attn_fn.weight", (int64_t) kHc * n_embd_, n_mix);
+@@ -156,6 +216,17 @@ void Ernie55::load_layer(int il) {
+         t2("attn_compressor_ape.weight", head_dim_, kCompressRatio);
+         t2("attn_output_a.weight", (int64_t) n_head_ * head_dim_ / o_groups_, (int64_t) o_groups_ * o_rank_);
+         t2("attn_output_b.weight", (int64_t) o_groups_ * o_rank_, n_embd_);
++        B.kv = mat("attn_kv.weight", n_embd_, head_dim_);
++        B.kv_norm = f32("attn_kv_a_norm.weight", head_dim_);
++        B.wo_a = mat("attn_output_a.weight", (int64_t) n_head_ * head_dim_ / o_groups_, (int64_t) o_groups_ * o_rank_);
++        B.wo_b = mat("attn_output_b.weight", (int64_t) o_groups_ * o_rank_, n_embd_);
++        Squeeze& S = B.comp;
++        S.dim = head_dim_;
++        S.width = head_dim_;   // 128-to-1 has no overlap: a block's rows are its own
++        S.wkv = mat("attn_compressor_kv.weight", n_embd_, S.width);
++        S.wgate = mat("attn_compressor_gate.weight", n_embd_, S.width);
++        S.ape = f32("attn_compressor_ape.weight", S.width, B.ratio);
++        S.norm = f32("attn_compressor_norm.weight", S.dim);
+     }
+ 
+     if (il < n_dense_) {
+@@ -190,9 +261,7 @@ void Ernie55::load_layer(int il) {
+ }
+ 
+ // The four streams' weights at the output are the last layer's, as in the code that runs them.
+-void Ernie55::on_loaded() {
+-    if (!kForwardPath) throw std::runtime_error(kUnwritten);
+-}
++void Ernie55::on_loaded() {}
+ 
+ int Ernie55::widest() const {
+     return std::max({q_rank_, o_groups_ * o_rank_, n_head_ * head_dim_, n_head_ * mla_qk_});
+@@ -200,11 +269,142 @@ int Ernie55::widest() const {
+ 
+ // The per-layer and per-token entry points: every one of them refuses, so a run says what is missing instead of
+ // producing tokens no kernel computed.
+-void Ernie55::layer_head(Layer&, int, int) { throw std::runtime_error(kUnwritten); }
+-void Ernie55::layer_tail(Layer&, int, int) { throw std::runtime_error(kUnwritten); }
++void Ernie55::layer_tail(Layer&, int, int n) { hc_post(fo_, hcw_, r_, n_embd_, n, st_); }
+ void Ernie55::output_rows(int, int, float*) { throw std::runtime_error(kUnwritten); }
+ void Ernie55::route(int, const float*, int32_t, int*, float*, float*) const { throw std::runtime_error(kUnwritten); }
+ void Ernie55::moe_shared(const Layer&, int, int) { throw std::runtime_error(kUnwritten); }
+ void Ernie55::save_layer(int, int64_t, uint8_t*) { throw std::runtime_error(kUnwritten); }
+ 
++// The window ring of every compressed layer and one ring per compressor; the MLA kind's latent cache is stage 3.
++void Ernie55::alloc_caches() {
++    raw_ring_ = std::min(opt_.max_context, window_ + kCompressRatio);
++    for (size_t il = 0; il < blocks_.size(); ++il) {
++        Block& B = blocks_[il];
++        if (B.ratio == 0) continue;
++        B.raw = (uint16_t*) seq_alloc((size_t) raw_ring_ * head_dim_ * sizeof(uint16_t), "the attention cache");
++        B.ring = (int) rows_ + B.ratio;
++        B.comp.kv = (float*) seq_alloc((size_t) B.ring * B.comp.width * sizeof(float), "the compressor's rows");
++        B.comp.score = (float*) seq_alloc((size_t) B.ring * B.comp.width * sizeof(float), "the compressor's rows");
++        B.rows = (uint16_t*) kv_alloc((size_t) head_dim_ * sizeof(uint16_t), B.ratio);
++    }
++}
++
++void Ernie55::assign_scratch() {
++    const size_t n = (size_t) rows_, heads = n * n_head_ * head_dim_, gate = n * (size_t) o_groups_ * o_rank_;
++    mix_ = fbuf(n * (kHc * (2 + kHc) + 1));
++    hcw_ = fbuf(n * (kHc + kHc * kHc));
++    t1_ = fbuf(n * q_rank_);
++    qr_ = fbuf(n * q_rank_);
++    q_ = fbuf(heads);
++    kv_ = fbuf(n * head_dim_);
++    att_ = fbuf(heads);
++    mx_ = fbuf(heads);
++    oa_ = fbuf(gate);
++    ob_ = fbuf(gate);
++    gt_ = fbuf(gate);
++    ckv_ = fbuf(n * head_dim_);
++    cscore_ = fbuf(n * head_dim_);
++}
++
++int Ernie55::keep_rows(const Block& B) const { return B.ratio - 1; }
++
++// A compressor's rows for n tokens from position `pos`, and the compressed row of each block they finish: normed,
++// turned by the block's first position and stored as fp16.  xn_ and xq_ hold the layer's input.
++void Ernie55::squeeze(Block& B, Squeeze& S, int64_t pos, int n) {
++    const long long* at = recording_ ? at_ : nullptr;
++    pair(S.wkv, S.wgate, ckv_, cscore_, n);
++    dsv4_state(ckv_, cscore_, fp(S.ape), S.kv, S.score, B.ring, S.width, B.ratio, pos, n, st_, at);
++    dsv4_squeeze(S.kv, S.score, B.ring, S.dim, B.ratio, S.width != S.dim, fp(S.norm), rms_eps_, rope_comp_, n_rot_,
++                 pos, n, B.rows, st_, at);
++}
++
++// Two matrices of the layer's input (xq_): for a token alone in one launch when they are of a shape and a format.
++void Ernie55::pair(const Dev& a, const Dev& b, float* ya, float* yb, int n) {
++    if (n == 1 && a.type == b.type && a.n_in == b.n_in && a.n_out == b.n_out &&
++        kernels::native_mmvq_supported((int) a.type)) {
++        kernels::MmvqSlots slots{};
++        slots.w[0] = a.p, slots.w[1] = b.p;
++        slots.x[0] = slots.x[1] = xq_;
++        slots.y[0] = ya, slots.y[1] = yb;
++        if (kernels::native_mmvq_slots((int) a.type, slots, 2, a.n_in, a.n_out, st_)) return;
++    }
++    lin(a, xn_, ya, n, xq_);
++    lin(b, xn_, yb, n, xq_);
++}
++
++// The compressed kind's attention: queries and the key a token leaves in the window ring, then the window's rows and
++// the compressed ones together, the heads mixed by attn_vha and the grouped output gated.
++void Ernie55::attention(Block& B, int64_t pos, int n) {
++    if (B.ratio == 0) throw std::runtime_error("ernie55: the MLA layers are stage 3 of this port");
++    const int dim = head_dim_, off = dim - n_rot_;
++    const long long* at = recording_ ? at_ : nullptr;
++    const int sized = at ? room(n) : 0;
++    lin(B.q_a, xn_, t1_, n, xq_);
++    rms_norm(t1_, fp(B.q_a_norm), qr_, q_rank_, n, rms_eps_, st_);
++    lin(B.q_b, qr_, q_, n);
++    dsv4_rope(q_, q_, dim, n_head_, off, n_rot_, B.rope, pos, 1, n, true, rms_eps_, false, st_, at);
++    lin(B.kv, xn_, kv_, n, xq_);
++    rms_norm(kv_, fp(B.kv_norm), kv_, dim, n, rms_eps_, st_);
++    dsv4_rope(kv_, kv_, dim, 1, off, n_rot_, B.rope, pos, 1, n, false, 0.f, false, st_, at);
++    if (at) {
++        store_f16_at(kv_, B.raw, dim, at, n, raw_ring_, st_);
++    } else {
++        const int row = (int) (pos % raw_ring_), head = std::min(n, raw_ring_ - row);
++        store_f16(kv_, B.raw, dim, row, head, st_);
++        if (head < n) store_f16(kv_ + (size_t) head * dim, B.raw, dim, 0, n - head, st_);
++    }
++
++    // The compressed row a token's block ends is there before the token attends: it reads its own block's.
++    squeeze(B, B.comp, pos, n);
++    const float scale = 1.f / std::sqrt((float) dim);
++    dsv4_attend(q_, B.raw, raw_ring_, window_, B.rows, B.ratio, nullptr, 0, 0, fp(B.sinks), att_, dim, n_head_, scale,
++                pos, n, st_, at, sized);
++    dsv4_rope(att_, att_, dim, n_head_, off, n_rot_, B.rope, pos, 1, n, false, 0.f, true, st_, at);
++    head_mix(att_, fp(B.vha), mx_, dim, n_head_, n, st_);
++    out_proj(B, n);
++}
++
++// The output projection: the heads in groups, each group through its own low-rank matrix, the gate of the q latent on
++// the groups, then all of them through one matrix.
++void Ernie55::out_proj(Block& B, int n) {
++    const int in = n_head_ * head_dim_ / o_groups_, out = o_groups_ * o_rank_;
++    const size_t row = strata::quant::row_bytes((int) B.wo_a.type, in);
++    if (n > 1) {   // a group's tokens together, for its matrix
++        permute_groups(mx_, q_, in, o_groups_, n, false, st_);
++    }
++    const float* x = n > 1 ? q_ : mx_;
++    for (int g = 0; g < o_groups_; ++g) {
++        Dev w = B.wo_a;
++        w.p = (uint8_t*) B.wo_a.p + (size_t) g * o_rank_ * row;
++        w.n_out = o_rank_;
++        lin(w, x + (size_t) g * n * in, oa_ + (size_t) g * n * o_rank_, n);
++    }
++    lin(B.gate, qr_, gt_, n);
++    const float* y = oa_;
++    if (n > 1) {
++        permute_groups(oa_, ob_, o_rank_, o_groups_, n, true, st_);
++        y = ob_;
++    }
++    mul_sigmoid(const_cast<float*>(y), gt_, out, n, out, false, st_);
++    lin(B.wo_b, y, ao_, n);
++}
++
++// A layer from its input to its router's copy: the streams mixed for attention, the attention, and the same for the
++// FFN, which is stage 4 of this port.
++void Ernie55::layer_head(Layer& L, int il, int n) {
++    Block& B = blocks_[(size_t) il];
++    hc_pre(r_, fp(B.hc_attn_fn), fp(B.hc_attn_scale), fp(B.hc_attn_base), mix_, hcw_, cur_, n_embd_, n, rms_eps_,
++           hc_eps_, sinkhorn_, st_);
++    rms_norm(cur_, fp(L.attn_norm), xn_, n_embd_, n, rms_eps_, st_);
++    kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
++    attention(B, pos_, n);
++    hc_post(ao_, hcw_, r_, n_embd_, n, st_);
++
++    hc_pre(r_, fp(B.hc_ffn_fn), fp(B.hc_ffn_scale), fp(B.hc_ffn_base), mix_, hcw_, cur_, n_embd_, n, rms_eps_,
++           hc_eps_, sinkhorn_, st_);
++    rms_norm(cur_, fp(L.ffn_norm), xn_, n_embd_, n, rms_eps_, st_);
++    kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
++    throw std::runtime_error("ernie55: a layer's FFN is stage 4 of this port");
++}
++
+ }  // namespace strata::poly
+diff --git a/engine/src/poly/ernie55.hpp b/engine/src/poly/ernie55.hpp
+index 9f29151..bf6c494 100644
+--- a/engine/src/poly/ernie55.hpp
++++ b/engine/src/poly/ernie55.hpp
+@@ -11,6 +11,7 @@
+ #pragma once
+ 
+ #include "engine.hpp"
++#include "strata/poly/kernels.hpp"
+ 
+ #include <array>
+ #include <vector>
+@@ -26,8 +27,6 @@ public:
+ protected:
+     void load_geometry() override;
+     void load_layer(int il) override;
+-    void alloc_caches() override {}
+-    void assign_scratch() override {}
+     void on_loaded() override;
+ 
+     // Still abstract until stage 2: these are declared so the architecture can be dispatched to and refuse, and the
+@@ -41,6 +40,8 @@ protected:
+ 
+     void layer_head(Layer& L, int il, int n) override;
+     void layer_tail(Layer& L, int il, int n) override;
++    void alloc_caches() override;
++    void assign_scratch() override;
+     void output_rows(int first, int rows, float* h) override;
+     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
+     void moe_shared(const Layer& L, int il, int n) override;
+@@ -53,9 +54,37 @@ private:
+     bool layer_kind(int il) const { return kind_[(size_t) il] == Kind::kMla; }
+ 
+     static constexpr int kHc = 4;   ///< residual streams; kernels.cu is written for four
++    static constexpr int kCompressRatio = 128;
+     static constexpr const char* kUnwritten =
+         "ernie55: the forward path of this port is not written yet";
+ 
++    /// A compressor: its matrices, and the rows of the positions whose block is not finished yet, in two rings.
++    struct Squeeze {
++        Dev wkv, wgate, ape, norm;
++        float* kv = nullptr;
++        float* score = nullptr;
++        int dim = 0, width = 0;
++    };
++
++    /// What a layer has beside the tensors every architecture has, and its caches.
++    struct Block {
++        int ratio = 0;   ///< positions to a compressed row: 0 for the MLA kind, 128 for the others
++        Dev hc_attn_fn, hc_attn_scale, hc_attn_base, hc_ffn_fn, hc_ffn_scale, hc_ffn_base;
++        Dev q_a, q_a_norm, q_b, kv, kv_norm, wo_a, wo_b, gate, vha, sinks;
++        Squeeze comp;
++        uint16_t* raw = nullptr;   ///< raw_ring_ rows of the last positions, fp16
++        uint16_t* rows = nullptr;  ///< a compressed row a block of ratio positions, fp16
++        int ring = 0;              ///< the compressors' ring rows
++        Rope rope;
++    };
++
++    void attention(Block& B, int64_t pos, int n);
++    void squeeze(Block& B, Squeeze& S, int64_t pos, int n);
++    void out_proj(Block& B, int n);
++    void pair(const Dev& a, const Dev& b, float* ya, float* yb, int n);
++    int keep_rows(const Block& B) const;
++
++    std::vector<Block> blocks_;
+     std::vector<Kind> kind_;   ///< one a layer, from attention.compress_ratios
+ 
+     int n_head_ = 0;          ///< 64 in both kinds
+@@ -71,9 +100,18 @@ private:
+     int latent_ = 0;          ///< the routed experts' width, ffn_routed_down's output
+     int n_dense_ = 0;         ///< leading layers that run a dense FFN instead of experts
+     int hc_ = 0;              ///< residual streams joined by hyper-connections
++    int sinkhorn_ = 0;        ///< hyper_connection.sinkhorn_iterations, 0 when the file does not say
+     float hc_eps_ = 0;
+     float situ_beta_ = 0, situ_linear_beta_ = 0;
+     std::array<float, 8> multimax_{};   ///< four ranges, then four scales, on the logits
++
++    float *mix_ = nullptr, *hcw_ = nullptr;
++    float *t1_ = nullptr, *qr_ = nullptr, *q_ = nullptr, *kv_ = nullptr, *att_ = nullptr, *mx_ = nullptr;
++    float *oa_ = nullptr, *ob_ = nullptr, *gt_ = nullptr, *ckv_ = nullptr, *cscore_ = nullptr;
++    int raw_ring_ = 0;
++    Rope rope_raw_;
++    Rope rope_comp_;
++    Dev hc_head_fn_, hc_head_scale_, hc_head_base_;
+ };
+ 
+ }  // namespace strata::poly
+diff --git a/engine/src/poly/kernels.cu b/engine/src/poly/kernels.cu
+index 1923e94..040c31d 100644
+--- a/engine/src/poly/kernels.cu
++++ b/engine/src/poly/kernels.cu
+@@ -6284,6 +6284,26 @@ bool& poly_pdl_scope() {
+     return on;
+ }
+ 
++// ERNIE's head mix: a [heads, heads] matrix over the head axis, one token a block, one value of the head a thread.
++__global__ void head_mix_kernel(const float* __restrict__ x, const float* __restrict__ vha, float* __restrict__ y,
++                                int dim, int heads) {
++    const float* xt = x + (size_t) blockIdx.x * heads * dim;
++    float* yt = y + (size_t) blockIdx.x * heads * dim;
++    const int hd = blockIdx.y * blockDim.x + threadIdx.x;
++    if (hd >= dim) return;
++    for (int h = 0; h < heads; ++h) {
++        const float* row = vha + (size_t) h * heads;
++        float acc = 0.0f;
++        for (int g = 0; g < heads; ++g) acc += row[g] * xt[(size_t) g * dim + hd];
++        yt[(size_t) h * dim + hd] = acc;
++    }
++}
++
++void head_mix(const float* x, const float* vha, float* y, int dim, int heads, int n, void* stream) {
++    if (dim <= 0 || heads <= 0 || n <= 0) return;
++    head_mix_kernel<<<dim3(n, (dim + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, vha, y, dim, heads);
++}
++
+ }  // namespace strata::poly
+ 
+ #include "draft_head_q4.cuh"
+-- 
+2.56.1
+

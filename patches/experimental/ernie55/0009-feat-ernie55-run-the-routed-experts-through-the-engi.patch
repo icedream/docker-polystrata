@@ -1,0 +1,225 @@
+From 0f2b1dc8cb8c2fc0ac9817b87edb78463bcb5f44 Mon Sep 17 00:00:00 2001
+From: Carl Kittelberger <icedream@icedream.pw>
+Date: Mon, 14 Dec 2026 22:26:16 +0100
+Subject: [PATCH 09/17] feat(ernie55): run the routed experts through the
+ engine's expert cache
+
+The router reads the layer's own input, the latent the experts take is placed where moe() looks for it, the shared expert runs beside it, and the norm, projection and sum happen in layer_tail. Three engine widths had to follow moe_in() and router_out(): the expert stacks' shapes in load_moe(), and the router's logits buffers, which a two-half router overflows. The model loads with 3454 of 21504 experts resident; the first expert call then crashes, see the notes.
+
+Upstream-PR: none
+---
+ engine/src/poly/engine.cpp  | 12 ++---
+ engine/src/poly/ernie55.cpp | 92 ++++++++++++++++++++++++++++++++++---
+ engine/src/poly/ernie55.hpp |  7 +++
+ 3 files changed, 99 insertions(+), 12 deletions(-)
+
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index 91e6928..3c7e4df 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -4373,12 +4373,12 @@ void Engine::read_expert_weights(const Shards& g, int il, Layer& L) const {
+                                      std::to_string(rows) + ", " + std::to_string(n_expert_) + "]");
+         return *t;
+     };
+-    const TensorInfo& td = exps("ffn_down_exps.weight", n_ff_exp_, n_embd_);
++    const TensorInfo& td = exps("ffn_down_exps.weight", n_ff_exp_, moe_in());
+     L.d_type = td.type;
+     L.d_bytes = g.payload(td) / (size_t) n_expert_;
+     L.exp_down = g.data(td);
+     if (tensor_in(g, il, "ffn_gate_up_exps.weight")) {
+-        const TensorInfo& gu = exps("ffn_gate_up_exps.weight", n_embd_, 2 * n_ff_exp_);
++        const TensorInfo& gu = exps("ffn_gate_up_exps.weight", moe_in(), 2 * n_ff_exp_);
+         L.gu_type = gu.type;
+         L.gu_stride = g.payload(gu) / (size_t) n_expert_;
+         L.gu_bytes = L.gu_stride / 2;
+@@ -4388,8 +4388,8 @@ void Engine::read_expert_weights(const Shards& g, int il, Layer& L) const {
+         L.u_bytes = L.gu_bytes;
+         L.u_stride = L.gu_stride;
+     } else {
+-        const TensorInfo& tg = exps("ffn_gate_exps.weight", n_embd_, n_ff_exp_);
+-        const TensorInfo& tu = exps("ffn_up_exps.weight", n_embd_, n_ff_exp_);
++        const TensorInfo& tg = exps("ffn_gate_exps.weight", moe_in(), n_ff_exp_);
++        const TensorInfo& tu = exps("ffn_up_exps.weight", moe_in(), n_ff_exp_);
+         L.gu_type = tg.type;
+         L.gu_stride = L.gu_bytes = g.payload(tg) / (size_t) n_expert_;
+         L.u_type = tu.type;
+@@ -9325,7 +9325,7 @@ void Engine::shared_scratch() {
+     u_ = fbuf(ff);
+     h_ = fbuf(std::max(ff, card_ff));
+     d_ = fbuf((size_t) card_rows() * n_embd_);   // the routed experts of a few tokens, until they are added up
+-    rl_ = fbuf(n * n_expert_);
++    rl_ = fbuf(n * std::max(n_expert_, router_out()));
+     logits_ = fbuf((size_t) n_vocab_);
+     if (buf_rows_ >= kStageRows && bf16_max_ > 0) wf_ = fbuf(bf16_max_);   // a BF16 matrix as floats, for lin()
+ }
+@@ -9513,7 +9513,7 @@ void Engine::alloc() {
+     at_ = (long long*) dmalloc(at_rows * 2 * sizeof(long long), "scratch");
+     h_at_stride_ = at_rows * 2;
+     h_at_ = (long long*) hmalloc(2 * h_at_stride_ * sizeof(long long), "pinned memory");
+-    h_rl_ = (float*) hmalloc(n * n_expert_ * sizeof(float), "pinned memory");
++    h_rl_ = (float*) hmalloc(n * std::max(n_expert_, router_out()) * sizeof(float), "pinned memory");
+     // the doorbell's input and answer (bells()): the card writes h_x_ and reads h_cpu_ while the host works on them
+     h_x_ = (float*) hmalloc(n * n_embd_ * sizeof(float), "pinned memory", bells());
+     h_cpu_ = (float*) hmalloc(n * n_embd_ * sizeof(float), "pinned memory", bells());
+diff --git a/engine/src/poly/ernie55.cpp b/engine/src/poly/ernie55.cpp
+index e41ec39..ac7d3ef 100644
+--- a/engine/src/poly/ernie55.cpp
++++ b/engine/src/poly/ernie55.cpp
+@@ -261,6 +261,25 @@ void Ernie55::load_layer(int il) {
+     t2("ffn_gate_shexp.weight", n_embd_, n_ff_shexp_);
+     t2("ffn_up_shexp.weight", n_embd_, n_ff_shexp_);
+     t2("ffn_down_shexp.weight", n_ff_shexp_, n_embd_);
++
++    B.lat_down = mat("ffn_routed_down.weight", n_embd_, latent_);
++    B.lat_norm = f32("ffn_routed_norm.weight", latent_);
++    B.lat_up = mat("ffn_routed_up.weight", latent_, n_embd_);
++    B.exp_scale = f32("exp_scale.weight", n_expert_);
++    B.exp_scale_h.resize((size_t) n_expert_);
++    {
++        const TensorInfo* t = tensor(il, "exp_scale.weight");
++        home(*t).payload(*t);
++        std::memcpy(B.exp_scale_h.data(), home(*t).data(*t), (size_t) n_expert_ * sizeof(float));
++    }
++    if (const TensorInfo* b = tensor(il, "exp_probs_b.bias")) {
++        B.exp_bias_h.resize((size_t) n_expert_);
++        home(*b).payload(*b);
++        std::memcpy(B.exp_bias_h.data(), home(*b).data(*b), (size_t) n_expert_ * sizeof(float));
++    }
++    // The expert stacks and the shared expert come through the engine's cache, which is what streams them from RAM:
++    // uploaded as ordinary tensors they are 77.5 GB of "dense" weights and nothing fits.
++    load_moe(il);
+ }
+ 
+ // The four streams' weights at the output are the last layer's, as in the code that runs them.
+@@ -270,12 +289,9 @@ int Ernie55::widest() const {
+     return std::max({q_rank_, o_groups_ * o_rank_, n_head_ * head_dim_, n_head_ * mla_qk_});
+ }
+ 
+-// The per-layer and per-token entry points: every one of them refuses, so a run says what is missing instead of
+-// producing tokens no kernel computed.
+-void Ernie55::layer_tail(Layer&, int, int n) { hc_post(fo_, hcw_, r_, n_embd_, n, st_); }
++// The entry points still to be written refuse, so a run says what is missing instead of producing tokens no kernel
++// computed.
+ void Ernie55::output_rows(int, int, float*) { throw std::runtime_error(kUnwritten); }
+-void Ernie55::route(int, const float*, int32_t, int*, float*, float*) const { throw std::runtime_error(kUnwritten); }
+-void Ernie55::moe_shared(const Layer&, int, int) { throw std::runtime_error(kUnwritten); }
+ void Ernie55::save_layer(int, int64_t, uint8_t*) { throw std::runtime_error(kUnwritten); }
+ 
+ // The window ring of every compressed layer and one ring per compressor; the MLA kind's latent cache is stage 3.
+@@ -310,6 +326,10 @@ void Ernie55::assign_scratch() {
+     const size_t ff = (size_t) std::max(n_ff_, n_ff_shexp_);
+     gu_ = fbuf(2 * ff);
+     hf_ = fbuf(ff);
++    if (n_dense_ < n_layer_) {
++        lat_ = fbuf(n * latent_);
++        shx_ = fbuf(n * n_embd_);
++    }
+ }
+ 
+ int Ernie55::keep_rows(const Block& B) const { return B.ratio - 1; }
+@@ -413,9 +433,69 @@ void Ernie55::layer_head(Layer& L, int il, int n) {
+     dbg("ffn_in", il, xn_, n_embd_);
+     if (il < n_dense_) {
+         dense_ffn(B, n);
++        // a dense layer has no MoE, so Engine::layer() returns before layer_tail: the write back into the streams
++        // happens here or the layer's FFN never reaches them
++        hc_post(fo_, hcw_, r_, n_embd_, n, st_);
+         return;
+     }
+-    throw std::runtime_error("ernie55: the routed experts are stage 4 of this port");
++    // The router reads the layer's own input, so it runs before anything overwrites xn_; the shared expert does too.
++    moe_router(L, n);
++    situ_ffn(L.sh_gate, L.sh_up, L.sh_down, xn_, shx_, n_ff_shexp_, n_embd_, n);
++
++    // Then the latent the experts take lands where moe() reads its expert input: xn_ on the card, h_x_ for the CPU
++    // experts, and xq_ as its quantized rows.
++    lin(B.lat_down, xn_, lat_, n, xq_);
++    ck(cudaMemcpyAsync(xn_, lat_, (size_t) n * latent_ * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)), "latent");
++    ck(cudaMemcpyAsync(h_x_, lat_, (size_t) n * latent_ * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)), "latent");
++    kernels::native_quantize_q8_1(lat_, xq_, latent_ * n, 1, st_);
++}
++
++// The shared expert runs in layer_head(), which is the only place that still holds the layer's own input, so this only
++// clears the sum the routed experts accumulate into: their rows are latent wide.
++void Ernie55::moe_shared(const Layer&, int, int n) {
++    ck(cudaMemsetAsync(fo_, 0, (size_t) n * latent_ * sizeof(float), cs(st_)), "expert sum");
++}
++
++// The routed experts' sum, then its norm and its projection out of the latent, then the shared expert that ran beside
++// them; the FFN joins the streams here.
++void Ernie55::layer_tail(Layer&, int il, int n) {
++    if (il >= n_dense_) {
++        Block& B = blocks_[(size_t) il];
++        rms_norm(fo_, fp(B.lat_norm), lat_, latent_, n, rms_eps_, st_);
++        lin(B.lat_up, lat_, fo_, n);
++        axpy(shx_, 1.0f, fo_, (size_t) n * n_embd_, true, st_);
++    }
++    hc_post(fo_, hcw_, r_, n_embd_, n, st_);
++}
++
++// The router's two halves sit side by side in one matrix, so the scores arrive 2 * n_expert wide: the probabilities are
++// the sum of the halves' sigmoids, the pick adds the layer's bias, and a weight is that probability renormalised over
++// the pick and scaled an expert.
++void Ernie55::route(int il, const float* logits, int32_t, int* ids, float* w, float* tmp) const {
++    const Block& B = blocks_[(size_t) il];
++    const int e_n = n_expert_;
++    for (int e = 0; e < e_n; ++e)
++        tmp[e] = 1.0f / (1.0f + std::exp(-logits[e])) + 1.0f / (1.0f + std::exp(-logits[e_n + e]));
++    const float* bias = B.exp_bias_h.size() == (size_t) e_n ? B.exp_bias_h.data() : nullptr;
++    const float* scale = B.exp_scale_h.size() == (size_t) e_n ? B.exp_scale_h.data() : nullptr;
++    float sum = 0.0f;
++    for (int k = 0; k < n_used_; ++k) {
++        int best = 0;
++        float best_v = -INFINITY;
++        for (int e = 0; e < e_n; ++e) {
++            bool taken = false;
++            for (int j = 0; j < k; ++j)
++                if (ids[j] == e) { taken = true; break; }
++            if (taken) continue;
++            const float v = tmp[e] + (bias ? bias[e] : 0.0f);
++            if (v > best_v) { best_v = v; best = e; }
++        }
++        ids[k] = best;
++        sum += tmp[best];
++    }
++    const float denom = sum > 1e-20f ? sum : 1e-20f;
++    for (int k = 0; k < n_used_; ++k)
++        w[k] = tmp[ids[k]] * (scale ? scale[ids[k]] : 1.0f) / denom;
+ }
+ 
+ // The leading layers' FFN: situ on the gate and the up matrix together, then down.
+diff --git a/engine/src/poly/ernie55.hpp b/engine/src/poly/ernie55.hpp
+index e794967..7e0e278 100644
+--- a/engine/src/poly/ernie55.hpp
++++ b/engine/src/poly/ernie55.hpp
+@@ -36,6 +36,8 @@ protected:
+     void save_card_rows(int64_t, int64_t, uint8_t*) override {}
+     void load_card_rows(const uint8_t*, int64_t, int64_t, int64_t, int64_t) override {}
+     int widest() const override;
++    int moe_in() const override { return latent_; }
++    int router_out() const override { return 2 * n_expert_; }
+     int streams() const override { return kHc; }
+ 
+     void layer_head(Layer& L, int il, int n) override;
+@@ -72,6 +74,9 @@ private:
+         Dev hc_attn_fn, hc_attn_scale, hc_attn_base, hc_ffn_fn, hc_ffn_scale, hc_ffn_base;
+         Dev q_a, q_a_norm, q_b, kv, kv_norm, wo_a, wo_b, gate, vha, sinks;
+         Dev ffn_gate, ffn_up, ffn_down;   ///< the leading dense layers' FFN
++        Dev lat_down, lat_norm, lat_up;  ///< the latent the routed experts run in
++        Dev exp_scale;                   ///< per-expert router weight
++        std::vector<float> exp_scale_h, exp_bias_h;   ///< the router's own copies, read on the host
+         Squeeze comp;
+         uint16_t* raw = nullptr;   ///< raw_ring_ rows of the last positions, fp16
+         uint16_t* rows = nullptr;  ///< a compressed row a block of ratio positions, fp16
+@@ -112,6 +117,8 @@ private:
+     float *oa_ = nullptr, *ob_ = nullptr, *gt_ = nullptr, *ckv_ = nullptr, *cscore_ = nullptr;
+     float* gu_ = nullptr;   ///< one row's gate and up back to back, which is how situ_rows() reads them
+     float* hf_ = nullptr;   ///< that row's situ output
++    float* lat_ = nullptr;  ///< the latent the experts read, n * latent_
++    float* shx_ = nullptr;  ///< the shared expert's output, before it joins the routed sum
+     int raw_ring_ = 0;
+     Rope rope_raw_;
+     Rope rope_comp_;
+-- 
+2.56.1
+

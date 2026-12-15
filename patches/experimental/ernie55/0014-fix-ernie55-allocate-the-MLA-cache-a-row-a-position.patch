@@ -1,0 +1,36 @@
+From 0f3d97afb3a23e96fb849d3db8e49e67b303c509 Mon Sep 17 00:00:00 2001
+From: Carl Kittelberger <icedream@icedream.pw>
+Date: Mon, 14 Dec 2026 23:37:49 +0100
+Subject: [PATCH 14/17] fix(ernie55): allocate the MLA cache a row a position
+
+kv_alloc()'s second argument is how many positions one block of its bytes
+covers, so a cache with a row a position takes 1; with the ring count the
+reservation held a single 1152-byte row, and the fourth token's store was
+already off the mapped end of it.
+
+Upstream-PR: none
+---
+ engine/src/poly/ernie55.cpp | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/engine/src/poly/ernie55.cpp b/engine/src/poly/ernie55.cpp
+index dbc2e8d..0b9b3b6 100644
+--- a/engine/src/poly/ernie55.cpp
++++ b/engine/src/poly/ernie55.cpp
+@@ -421,9 +421,11 @@ void Ernie55::alloc_caches() {
+         Block& B = blocks_[il];
+         if (B.ratio == 0) {
+             // The MLA kind compresses nothing: it keeps a row a position for the whole context, which is what its
+-            // indexer selects from.  12.9 KB a token over the six layers.
++            // indexer selects from.  12.9 KB a token over the six layers.  kv_alloc()'s second argument is the count
++            // of positions one block of its bytes covers, so a row a position takes 1: the ring as the count would
++            // reserve one row for the whole context and leave cover() nothing more to map for it.
+             B.mla_ring = opt_.max_context;
+-            B.mla = (uint16_t*) kv_alloc((size_t) mla_rank_ * sizeof(uint16_t), B.mla_ring);
++            B.mla = (uint16_t*) kv_alloc((size_t) mla_rank_ * sizeof(uint16_t), 1);
+             continue;
+         }
+         B.raw = (uint16_t*) seq_alloc((size_t) raw_ring_ * head_dim_ * sizeof(uint16_t), "the attention cache");
+-- 
+2.56.1
+

@@ -1,0 +1,116 @@
+From 758242ac6d1d7f5247a9a1742d2a6cbb4da3fca4 Mon Sep 17 00:00:00 2001
+From: Carl Kittelberger <icedream@icedream.pw>
+Date: Mon, 14 Dec 2026 21:44:17 +0100
+Subject: [PATCH 04/17] fix(ernie55): take the two layer kinds' widths from the
+ right metadata keys
+
+The compressed kind's head is attention.key_length_swa (512), not attention.key_length (576, which includes the rope), and the MLA kind's key length already contains its rope, so attn_k_b's first dimension is that minus the rope (192). The dense layer's width comes from feed_forward_length, which load_shape does not fill. ERNIE 5.5 also needed a pre-tokenizer: its rule is DeepSeek-V3's three patterns.
+
+Upstream-PR: none
+---
+ engine/src/poly/ernie55.cpp        | 16 +++++++++-------
+ engine/src/poly/ernie55.hpp        |  5 +++--
+ terminal/tools/strata_tokenizer.py |  4 ++++
+ 3 files changed, 16 insertions(+), 9 deletions(-)
+
+diff --git a/engine/src/poly/ernie55.cpp b/engine/src/poly/ernie55.cpp
+index 0eb33ae..cb442b2 100644
+--- a/engine/src/poly/ernie55.cpp
++++ b/engine/src/poly/ernie55.cpp
+@@ -32,7 +32,7 @@ void Ernie55::load_geometry() {
+     };
+ 
+     n_head_ = shape_i("attention.head_count");
+-    head_dim_ = shape_i("attention.key_length");
++    head_dim_ = shape_i("attention.key_length_swa");   // the compressed kind: 512. key_length is 576, the key and its rope
+     n_rot_ = shape_i("rope.dimension_count");
+     window_ = shape_i("attention.sliding_window");
+     q_rank_ = shape_i("attention.q_lora_rank");
+@@ -41,11 +41,13 @@ void Ernie55::load_geometry() {
+     idx_heads_ = shape_i("attention.indexer.head_count");
+     idx_dim_ = shape_i("attention.indexer.key_length");
+     idx_top_k_ = shape_i("attention.indexer.top_k");
+-    mla_qk_nope_ = shape_i("attention.key_length_mla");
++    mla_qk_ = shape_i("attention.key_length_mla");      // the MLA kind: 256 including the rope, not 256 plus it
++    mla_nope_ = mla_qk_ - n_rot_;
+     mla_v_ = shape_i("attention.value_length_mla");
+     hc_ = shape_i("hyper_connection.count");
+     hc_eps_ = shape_f("hyper_connection.epsilon");
+     latent_ = shape_i("expert_latent_length");
++    n_ff_ = shape_i("feed_forward_length");   // the leading dense layer's width; load_shape fills the experts' only
+     n_dense_ = shape_i("leading_dense_block_count");
+     situ_beta_ = shape_f("activation.situ_beta");
+     situ_linear_beta_ = shape_f("activation.situ_linear_beta");
+@@ -55,9 +57,9 @@ void Ernie55::load_geometry() {
+     need(shape_i("expert_shared_count") == 1, "expert_shared_count is not 1");
+     need(n_head_ > 0 && n_head_ % 2 == 0 && idx_heads_ > 0 && idx_dim_ == 128 && idx_top_k_ > 0,
+          "bad attention.head_count or indexer geometry");
+-    need(n_rot_ > 0 && n_rot_ % 2 == 0 && n_rot_ < mla_qk_nope_ + n_rot_ && n_rot_ <= idx_dim_,
++    need(n_rot_ > 0 && n_rot_ % 2 == 0 && n_rot_ < mla_qk_ && n_rot_ <= idx_dim_,
+          "bad rope.dimension_count");
+-    need(head_dim_ > n_rot_ && mla_qk_nope_ > 0 && mla_v_ > 0, "bad attention.key_length_mla or value_length_mla");
++    need(head_dim_ > n_rot_ && mla_nope_ > 0 && mla_v_ > 0, "bad attention.key_length_mla or value_length_mla");
+     need(o_groups_ > 0 && n_head_ % o_groups_ == 0 && o_rank_ > 0, "bad attention.output_group_count or lora rank");
+     need(q_rank_ > 0 && latent_ > 0 && window_ > 0, "bad attention.q_lora_rank, expert_latent_length or sliding_window");
+     need(n_dense_ >= 0 && n_dense_ < n_layer_, "leading_dense_block_count is not a prefix of the layers");
+@@ -108,7 +110,7 @@ void Ernie55::load_layer(int il) {
+ 
+     const int n_mix = kHc * (2 + kHc);
+     const bool mla = layer_kind(il);
+-    const int q_dim = mla ? n_head_ * (mla_qk_nope_ + n_rot_) : n_head_ * head_dim_;
++    const int q_dim = mla ? n_head_ * mla_qk_ : n_head_ * head_dim_;
+     const int gate_dim = mla ? n_head_ * mla_v_ : o_groups_ * o_rank_;
+ 
+     t1("attn_norm.weight", n_embd_);
+@@ -132,7 +134,7 @@ void Ernie55::load_layer(int il) {
+         t1("attn_kv_a_norm.weight", 512);
+         const TensorInfo* k_b = tensor(il, "attn_k_b.weight");
+         need(k_b != nullptr, blk(il, "attn_k_b.weight") + " is missing");
+-        need(k_b->shape.size() == 3 && (int64_t) k_b->shape[0] == mla_qk_nope_ && (int64_t) k_b->shape[2] == n_head_,
++        need(k_b->shape.size() == 3 && (int64_t) k_b->shape[0] == mla_nope_ && (int64_t) k_b->shape[2] == n_head_,
+              blk(il, "attn_k_b.weight") + " is " + shape_of(*k_b));
+         const TensorInfo* v_b = tensor(il, "attn_v_b.weight");
+         need(v_b != nullptr, blk(il, "attn_v_b.weight") + " is missing");
+@@ -193,7 +195,7 @@ void Ernie55::on_loaded() {
+ }
+ 
+ int Ernie55::widest() const {
+-    return std::max({q_rank_, o_groups_ * o_rank_, n_head_ * head_dim_, n_head_ * (mla_qk_nope_ + n_rot_)});
++    return std::max({q_rank_, o_groups_ * o_rank_, n_head_ * head_dim_, n_head_ * mla_qk_});
+ }
+ 
+ // The per-layer and per-token entry points: every one of them refuses, so a run says what is missing instead of
+diff --git a/engine/src/poly/ernie55.hpp b/engine/src/poly/ernie55.hpp
+index cadf646..9f29151 100644
+--- a/engine/src/poly/ernie55.hpp
++++ b/engine/src/poly/ernie55.hpp
+@@ -59,8 +59,9 @@ private:
+     std::vector<Kind> kind_;   ///< one a layer, from attention.compress_ratios
+ 
+     int n_head_ = 0;          ///< 64 in both kinds
+-    int head_dim_ = 0;        ///< the compressed kind's key length, 512
+-    int mla_qk_nope_ = 0;     ///< the MLA kind's key length without its rope, 192
++    int head_dim_ = 0;        ///< the compressed kind's key length, attention.key_length_swa (512; attention.key_length is 576 and includes the rope)
++    int mla_qk_ = 0;          ///< the MLA kind's whole key length including its rope, attention.key_length_mla (256, of which 64 turn)
++    int mla_nope_ = 0;        ///< the same without the rope (192), the first dimension of attn_k_b
+     int mla_v_ = 0;           ///< the MLA kind's value length, 256
+     int n_rot_ = 0;           ///< 64 in both kinds
+     int window_ = 0;          ///< the raw ring the compressed kind reads
+diff --git a/terminal/tools/strata_tokenizer.py b/terminal/tools/strata_tokenizer.py
+index c455fd8..e784630 100644
+--- a/terminal/tools/strata_tokenizer.py
++++ b/terminal/tools/strata_tokenizer.py
+@@ -255,6 +255,10 @@ def pre_tokenizer_kind(pre) -> str | None:
+         return "qwen2"
+     if p.startswith("deepseek"):
+         return "deepseek3"
++    if p == "ernie5":
++        # ERNIE 5.5's three patterns are DeepSeek-V3's: the second and third are the same text, and the first spells
++        # its 1-to-3 digit grouping as a lookahead that cuts the same runs (llama.cpp LLAMA_VOCAB_PRE_TYPE_ERNIE5).
++        return "deepseek3"
+     # the types PolyStrata's models name, each with its rule in the tables above (GLM, Flint, DeepSeek V4, LFM2, Gemma 4)
+     if p in PRE_PATTERNS or p in PRE_SEQUENCES or p in IGNORE_MERGES or p in RAW:
+         return "poly"
+-- 
+2.56.1
+

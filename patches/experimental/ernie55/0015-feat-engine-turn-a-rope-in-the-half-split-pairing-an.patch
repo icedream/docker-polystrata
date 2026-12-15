@@ -1,0 +1,84 @@
+From 7b1ead498474aef4d25d50dcfd81ac746a2f2ec1 Mon Sep 17 00:00:00 2001
+From: Carl Kittelberger <icedream@icedream.pw>
+Date: Tue, 15 Dec 2026 00:01:15 +0100
+Subject: [PATCH 15/17] feat(engine): turn a rope in the half-split pairing and
+ raise a window's scores
+
+A sparse-attention indexer whose keys turn half-split needs that pairing, and its selection has to keep the sliding window whatever the scores say: the reference's mask does that with +inf.
+
+Upstream-PR: none
+---
+ engine/include/strata/poly/kernels.hpp |  9 +++++++
+ engine/src/poly/kernels.cu             | 36 ++++++++++++++++++++++++++
+ 2 files changed, 45 insertions(+)
+
+diff --git a/engine/include/strata/poly/kernels.hpp b/engine/include/strata/poly/kernels.hpp
+index de3cfa5..e13362c 100644
+--- a/engine/include/strata/poly/kernels.hpp
++++ b/engine/include/strata/poly/kernels.hpp
+@@ -750,6 +750,15 @@ void dsv4_idx_score(const float* q, const float* w, const uint16_t* keys, float*
+ /// scores, the lower row first among equals, or all of them when it sees n_top or fewer.  sel_stride apart.
+ void dsv4_select(const float* score, int score_stride, int32_t* sel, int sel_stride, int n_top, int ratio,
+                  int64_t pos, int rows, void* stream, const long long* at = nullptr);
++/// Rows of indexer scores: for each of the `rows` tokens from position pos, the scores of its last `window` keys
++/// become +inf.  A selection over them then keeps the window whatever their scores, which is how the reference's mask
++/// makes the window always attended.  score_stride floats a token's scores.
++void dsv4_window_inf(float* score, int score_stride, int window, int64_t pos, int rows, void* stream);
++/// The turn in the half-split pairing (ggml's LLAMA_ROPE_TYPE_NEOX): of a head's n_rot values at `off`, value i turns
++/// with value i + n_rot / 2 at theta_scale raised to i (theta_scale = freq_base^(-2 / n_rot)).  Token t's position is
++/// pos + t * step.  dim values a head, `heads` heads a token.  y may be x.
++void rope_neox(const float* x, float* y, int dim, int heads, int off, int n_rot, float theta_scale, int64_t pos,
++               int step, int rows, void* stream);
+ /// The attention of the tokens from position pos.  Token t (position p) attends the raw rows of the `window`
+ /// positions up to p (row p at p % ring of `raw`), then compressed rows of `comp`: with sel, the
+ /// min((p + 1) / ratio, top) of its list; without, every one below (p + 1) / ratio; with comp null, none.  The
+diff --git a/engine/src/poly/kernels.cu b/engine/src/poly/kernels.cu
+index 1d5b47b..66bcdcf 100644
+--- a/engine/src/poly/kernels.cu
++++ b/engine/src/poly/kernels.cu
+@@ -6341,6 +6341,42 @@ void merge_groups(const float* a, int a_in, const float* b, int b_in, float* y,
+                                                                                           groups);
+ }
+ 
++__global__ void window_inf_kernel(float* __restrict__ score, int stride, int window, int64_t pos) {
++    const int64_t t = blockIdx.y, p = pos + t;
++    const int64_t from = p + 1 > window ? p + 1 - window : 0;
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (from + i > p) return;
++    score[t * (size_t) stride + from + i] = INFINITY;
++}
++
++void dsv4_window_inf(float* score, int score_stride, int window, int64_t pos, int rows, void* stream) {
++    if (score == nullptr || window <= 0 || rows <= 0) return;
++    window_inf_kernel<<<dim3((window + 63) / 64, rows), 64, 0, (cudaStream_t) stream>>>(score, score_stride, window,
++                                                                                      pos);
++}
++
++__global__ void rope_neox_kernel(const float* __restrict__ x, float* __restrict__ y, int dim, int heads, int off,
++                                 int n_rot, float theta_scale, int64_t pos, int step) {
++    const int half = n_rot / 2;
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= half) return;
++    const size_t base = ((size_t) blockIdx.z * heads + blockIdx.y) * dim + off;
++    const float* xt = x + base;
++    float* yt = y + base;
++    const float ang = (float) (pos + (int64_t) blockIdx.z * step) * powf(theta_scale, (float) i);
++    const float c = cosf(ang), s = sinf(ang);
++    const float a = xt[i], b = xt[i + half];
++    yt[i] = a * c - b * s;
++    yt[i + half] = a * s + b * c;
++}
++
++void rope_neox(const float* x, float* y, int dim, int heads, int off, int n_rot, float theta_scale, int64_t pos,
++               int step, int rows, void* stream) {
++    if (x == nullptr || y == nullptr || n_rot <= 0 || heads <= 0 || rows <= 0) return;
++    rope_neox_kernel<<<dim3((n_rot / 2 + 63) / 64, heads, rows), 64, 0, (cudaStream_t) stream>>>(
++            x, y, dim, heads, off, n_rot, theta_scale, pos, step);
++}
++
+ // Four ranges and four scales as the model gives them, by value: a kernel argument has room for eight floats.
+ struct MultimaxParams {
+     float r0, r1, r2, r3, t0, t1, t2, t3;
+-- 
+2.56.1
+
